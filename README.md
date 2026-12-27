@@ -25,7 +25,7 @@ Add the plugin path to your `~/.config/opencode/opencode.jsonc`:
 
 ```jsonc
 {
-  "plugin": [
+  "plugins": [
     "/Users/<you>/Documents/opencode-agy-bridge"
   ]
 }
@@ -35,19 +35,19 @@ Or drop a symlink/copy into `~/.config/opencode/plugins/opencode-agy-bridge`.
 
 ### Optional plugin configuration
 
-If `agy` is not on your `PATH`, you can point directly to it via plugin options or environment variables (`OPENCODE_AGY_PATH` / `AGY_PATH`):
+If `agy` is not on your `PATH` (or uses a custom `HOME`), you can configure it via plugin options or environment variables (`OPENCODE_AGY_PATH` / `AGY_PATH`):
 
 ```jsonc
 {
-  "plugin": [
-    [
-      "/Users/<you>/Documents/opencode-agy-bridge",
-      {
+  "plugins": [
+    {
+      "package": "/Users/<you>/Documents/opencode-agy-bridge",
+      "options": {
         "agyPath": "/path/to/agy",
         "sandbox": true,
         "disableTelemetry": true
       }
-    ]
+    }
   ]
 }
 ```

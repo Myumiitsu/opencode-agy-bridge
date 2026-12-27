@@ -1,0 +1,203 @@
+import { createHash, randomBytes, randomUUID } from "node:crypto"
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http"
+import { fileURLToPath } from "node:url"
+import type { LanguageModelV3FunctionTool } from "@ai-sdk/provider"
+import { MCP_SERVER_NAME } from "../constants.ts"
+
+export interface McpToolDefinition {
+  readonly name: string
+  readonly description?: string
+  readonly inputSchema: Record<string, unknown>
+}
+
+export interface McpToolCallResult {
+  readonly content: ReadonlyArray<{ readonly type: "text"; readonly text: string }>
+  readonly isError?: boolean
+}
+
+export interface BridgedToolCallEvent {
+  readonly toolCallId: string
+  readonly toolName: string
+  readonly input: string
+}
+
+const MAX_SHORT_NAME = 56
+
+export function toBridgeToolName(originalName: string): string {
+  if (originalName.length <= MAX_SHORT_NAME && /^[a-zA-Z0-9_-]+$/.test(originalName)) {
+    return originalName
+  }
+  const hash = createHash("sha256").update(originalName).digest("hex").slice(0, 10)
+  return `${originalName.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, MAX_SHORT_NAME - 11)}_${hash}`
+}
+
+export function resolveOriginalToolName(
+  bridgeName: string,
+  tools: readonly LanguageModelV3FunctionTool[],
+): string | undefined {
+  return tools.find((tool) => toBridgeToolName(tool.name) === bridgeName)?.name
+}
+
+interface PendingCall {
+  readonly toolCallId: string
+  readonly toolName: string
+  readonly resolve: (result: McpToolCallResult) => void
+}
+
+/**
+ * Localhost HTTP bridge paired with `bin/opencode-mcp-bridge.mjs`.
+ * When `agy acp` invokes an OpenCode tool, this bridge pauses the MCP `tools/call`
+ * request and notifies the active `LanguageModelV3` stream so OpenCode can run the
+ * tool under its own permission system and return the `tool-result` on the next step.
+ */
+export class OpenCodeToolBridge {
+  readonly token = randomBytes(24).toString("hex")
+  readonly shimPath = fileURLToPath(new URL("../../bin/opencode-mcp-bridge.mjs", import.meta.url))
+
+  private server: Server | undefined
+  private port = 0
+  private tools: readonly LanguageModelV3FunctionTool[] = []
+  private pending = new Map<string, PendingCall>()
+  private onToolCall: ((event: BridgedToolCallEvent) => void) | undefined
+
+  get url(): string {
+    return `http://127.0.0.1:${this.port}`
+  }
+
+  mcpServerConfig() {
+    return {
+      name: MCP_SERVER_NAME,
+      command: process.execPath,
+      args: [this.shimPath],
+      env: [
+        { name: "OPENCODE_AGY_BRIDGE_URL", value: this.url },
+        { name: "OPENCODE_AGY_BRIDGE_TOKEN", value: this.token },
+      ],
+    }
+  }
+
+  setTools(tools: readonly LanguageModelV3FunctionTool[]): void {
+    this.tools = tools
+  }
+
+  setToolCallHandler(handler: ((event: BridgedToolCallEvent) => void) | undefined): void {
+    this.onToolCall = handler
+  }
+
+  hasPending(): boolean {
+    return this.pending.size > 0
+  }
+
+  resolveToolResult(toolCallId: string, text: string, isError = false): boolean {
+    const call = this.pending.get(toolCallId)
+    if (!call) return false
+    this.pending.delete(toolCallId)
+    call.resolve({
+      isError,
+      content: [{ type: "text", text }],
+    })
+    return true
+  }
+
+  cancelAll(reason = "Cancelled by user."): void {
+    for (const call of this.pending.values()) {
+      call.resolve({
+        isError: true,
+        content: [{ type: "text", text: reason }],
+      })
+    }
+    this.pending.clear()
+  }
+
+  async start(): Promise<void> {
+    if (this.server) return
+    const server = createServer((req, res) => {
+      void this.handleHttp(req, res)
+    })
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject)
+      server.listen(0, "127.0.0.1", () => {
+        server.off("error", reject)
+        resolve()
+      })
+    })
+    const address = server.address()
+    if (!address || typeof address === "string") {
+      server.close()
+      throw new Error("Failed to bind local OpenCode tool bridge")
+    }
+    this.port = address.port
+    this.server = server
+  }
+
+  async close(): Promise<void> {
+    this.cancelAll("Session closed.")
+    const server = this.server
+    this.server = undefined
+    if (!server) return
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+  }
+
+  private async handleHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (req.method !== "POST" || req.headers.authorization !== `Bearer ${this.token}`) {
+      res.writeHead(401, { "content-type": "application/json" })
+      res.end(JSON.stringify({ error: "Unauthorized" }))
+      return
+    }
+
+    const body = await readJsonBody(req)
+    if (req.url === "/tools/list") {
+      const definitions: McpToolDefinition[] = this.tools.map((tool) => ({
+        name: toBridgeToolName(tool.name),
+        description: tool.description,
+        inputSchema: (tool.inputSchema ?? { type: "object", properties: {} }) as Record<string, unknown>,
+      }))
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(JSON.stringify({ tools: definitions }))
+      return
+    }
+
+    if (req.url === "/tools/call") {
+      const bridgeName = typeof body?.name === "string" ? body.name : ""
+      const originalName = resolveOriginalToolName(bridgeName, this.tools)
+      if (!originalName) {
+        res.writeHead(200, { "content-type": "application/json" })
+        res.end(
+          JSON.stringify({
+            isError: true,
+            content: [{ type: "text", text: `Unknown OpenCode tool: ${bridgeName}` }],
+          }),
+        )
+        return
+      }
+
+      const toolCallId = `agy_call_${randomUUID().replace(/-/g, "").slice(0, 16)}`
+      const inputJson = JSON.stringify(body?.arguments ?? {})
+      const result = await new Promise<McpToolCallResult>((resolve) => {
+        this.pending.set(toolCallId, { toolCallId, toolName: originalName, resolve })
+        this.onToolCall?.({ toolCallId, toolName: originalName, input: inputJson })
+      })
+
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(JSON.stringify(result))
+      return
+    }
+
+    res.writeHead(404, { "content-type": "application/json" })
+    res.end(JSON.stringify({ error: "Not found" }))
+  }
+}
+
+async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = []
+  for await (const chunk of req) {
+    chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk)
+  }
+  const text = Buffer.concat(chunks).toString("utf8").trim()
+  if (!text) return {}
+  try {
+    return JSON.parse(text) as Record<string, unknown>
+  } catch {
+    return {}
+  }
+}

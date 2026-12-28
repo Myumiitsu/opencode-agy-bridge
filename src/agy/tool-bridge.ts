@@ -148,6 +148,9 @@ export class OpenCodeToolBridge {
       command: process.execPath,
       args: [this.shimPath],
       env: [
+        // Stock OpenCode is a compiled Bun executable: without this, `process.execPath <script>`
+        // is parsed as an OpenCode CLI command. Node ignores the variable.
+        { name: "BUN_BE_BUN", value: "1" },
         { name: "OPENCODE_AGY_BRIDGE_URL", value: this.url },
         { name: "OPENCODE_AGY_BRIDGE_TOKEN", value: this.token },
       ],

@@ -17,7 +17,7 @@ No forked OpenCode core, no separate background daemon, and no custom tool wrapp
 ## Prerequisites
 
 - **OpenCode `>= 2.6.6`** (stock installation)
-- **Node.js `>= 22.0.0`** (for running unit tests and the stdio MCP bridge shim)
+- **Node.js `>= 22.0.0`** (for running unit tests; the stdio MCP bridge shim runs on OpenCode's own bundled Bun runtime)
 - **Antigravity CLI (`agy`)** installed and signed in (`agy login`)
 
 ## Installation
@@ -89,6 +89,16 @@ npm test
 
 All tests use Node's built-in test runner (`node --test`) and require no external dependencies or live network access.
 
+To also check the MCP bridge shim under the runtime stock OpenCode uses, point the test at your `opencode-cli` binary (on macOS, `ps ax | grep opencode-cli` shows its path while OpenCode is running):
+
+```bash
+OPENCODE_AGY_TEST_RUNTIME="/path/to/opencode-cli" node --test test/tool-bridge.test.ts
+```
+
+## Troubleshooting
+
+- **`No directory or command named ".../bin/opencode-mcp-bridge.mjs"`:** the plugin predates the stock-runtime fix, so OpenCode's compiled binary treated the shim as a CLI argument. Update the plugin and restart OpenCode.
+
 ## Known limitations
 
 - Requires a locally installed and authenticated `agy` CLI that supports `agy models` and `agy acp`.
@@ -97,7 +107,7 @@ All tests use Node's built-in test runner (`node --test`) and require no externa
 
 ## Credits
 
-Created by **Myumiitsu** with AI-assisted development (Gemini 4 Neon via Antigravity / OpenCode).
+Created by **Myumiitsu** with AI-assisted development (Gemini 4 Neon via Antigravity / OpenCode; stock-runtime MCP bridge fix by Claude Opus 5.6, Anthropic).
 
 ## License
 

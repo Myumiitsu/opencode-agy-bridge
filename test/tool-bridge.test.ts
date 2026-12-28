@@ -21,7 +21,10 @@ test("OpenCodeToolBridge + stdio MCP shim round-trips tools/list and paused tool
   await bridge.start()
 
   const cfg = bridge.mcpServerConfig()
-  const child = spawn(cfg.command, [...cfg.args], {
+  // Compiled Bun hosts (stock OpenCode) need this to run the shim instead of their own CLI.
+  assert.ok(cfg.env.some((item) => item.name === "BUN_BE_BUN" && item.value === "1"))
+  // Set OPENCODE_AGY_TEST_RUNTIME to an `opencode-cli` path to exercise the shim under stock OpenCode.
+  const child = spawn(process.env.OPENCODE_AGY_TEST_RUNTIME ?? cfg.command, [...cfg.args], {
     env: {
       ...process.env,
       ...Object.fromEntries(cfg.env.map((item) => [item.name, item.value])),

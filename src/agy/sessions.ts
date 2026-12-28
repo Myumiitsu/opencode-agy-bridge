@@ -3,7 +3,7 @@ import type { AgyPluginOptions, EffortLevel } from "../constants.ts"
 import { AgyAcpClient, type AcpPromptResult } from "./acp-client.ts"
 import { resolveAgyBinary } from "./binary.ts"
 import { resolveAgyModelId, type CatalogModel } from "./catalog.ts"
-import { OpenCodeToolBridge } from "./tool-bridge.ts"
+import { OpenCodeToolBridge, type BridgedToolCallEvent } from "./tool-bridge.ts"
 
 export type StepEvent =
   | { readonly type: "text-delta"; readonly text: string }
@@ -34,11 +34,14 @@ interface WorkerEntry {
   readonly bridge: OpenCodeToolBridge
   inFlightTurn: Promise<AcpPromptResult> | undefined
   activeStep: ActiveStep | undefined
+  queuedToolCalls: BridgedToolCallEvent[]
+  toolBatchTimer: ReturnType<typeof setTimeout> | undefined
   idleTimer: ReturnType<typeof setTimeout> | undefined
   initializedWithPrompt: boolean
 }
 
 const DEFAULT_IDLE_MS = 10 * 60_000
+const TOOL_BATCH_WINDOW_MS = 15
 
 /**
  * Coordinates long-lived `agy acp` workers per OpenCode session so multi-step tool calls
@@ -94,10 +97,13 @@ export class AgySessionManager {
 
     // Case 1: Resuming an in-flight ACP turn with new OpenCode tool-results.
     const toolResults = extractTrailingToolResults(request.prompt)
-    if (worker.inFlightTurn && worker.bridge.hasPending() && toolResults.length > 0) {
+    if (worker.inFlightTurn && (worker.bridge.hasPending() || worker.queuedToolCalls.length > 0) && toolResults.length > 0) {
       await this.runStep(worker, request.emit, request.signal, () => {
         for (const result of toolResults) {
           worker!.bridge.resolveToolResult(result.toolCallId, result.text, result.isError)
+        }
+        if (worker!.queuedToolCalls.length > 0) {
+          this.flushQueuedToolCalls(worker!)
         }
       })
       return
@@ -156,6 +162,8 @@ export class AgySessionManager {
     if (!worker) return
     this.workers.delete(sessionID)
     this.clearIdleTimer(worker)
+    this.clearToolBatchTimer(worker)
+    worker.queuedToolCalls.length = 0
     worker.bridge.cancelAll("Session retired.")
     await Promise.allSettled([worker.client.stop(), worker.bridge.close()])
   }
@@ -180,6 +188,8 @@ export class AgySessionManager {
       bridge,
       inFlightTurn: undefined,
       activeStep: undefined,
+      queuedToolCalls: [],
+      toolBatchTimer: undefined,
       idleTimer: undefined,
       initializedWithPrompt: false,
     }
@@ -191,18 +201,15 @@ export class AgySessionManager {
     })
 
     bridge.setToolCallHandler((call) => {
-      const step = worker.activeStep
-      if (!step || step.settled) return
-      step.settled = true
-      worker.activeStep = undefined
-      step.emit({
-        type: "tool-call",
-        toolCallId: call.toolCallId,
-        toolName: call.toolName,
-        input: call.input,
-      })
-      step.emit({ type: "finish", reason: "tool-calls" })
-      step.resolve()
+      worker.queuedToolCalls.push(call)
+      if (!worker.activeStep || worker.activeStep.settled) return
+      if (!worker.toolBatchTimer) {
+        worker.toolBatchTimer = setTimeout(() => {
+          worker.toolBatchTimer = undefined
+          this.flushQueuedToolCalls(worker)
+        }, TOOL_BATCH_WINDOW_MS)
+        worker.toolBatchTimer.unref?.()
+      }
     })
 
     try {
@@ -216,6 +223,32 @@ export class AgySessionManager {
     return worker
   }
 
+  private flushQueuedToolCalls(worker: WorkerEntry): void {
+    this.clearToolBatchTimer(worker)
+    const step = worker.activeStep
+    if (!step || step.settled || worker.queuedToolCalls.length === 0) return
+    const batch = worker.queuedToolCalls.splice(0, worker.queuedToolCalls.length)
+    step.settled = true
+    worker.activeStep = undefined
+    for (const call of batch) {
+      step.emit({
+        type: "tool-call",
+        toolCallId: call.toolCallId,
+        toolName: call.toolName,
+        input: call.input,
+      })
+    }
+    step.emit({ type: "finish", reason: "tool-calls" })
+    step.resolve()
+  }
+
+  private clearToolBatchTimer(worker: WorkerEntry): void {
+    if (worker.toolBatchTimer) {
+      clearTimeout(worker.toolBatchTimer)
+      worker.toolBatchTimer = undefined
+    }
+  }
+
   private runStep(
     worker: WorkerEntry,
     emit: (event: StepEvent) => void,
@@ -223,14 +256,36 @@ export class AgySessionManager {
     trigger: () => void,
   ): Promise<void> {
     return new Promise<void>((resolve, reject) => {
-      const step: ActiveStep = { emit, resolve, reject, settled: false }
+      let cleanedUp = false
+      const cleanup = () => {
+        if (cleanedUp) return
+        cleanedUp = true
+        signal?.removeEventListener("abort", onAbort)
+      }
+
+      const step: ActiveStep = {
+        emit,
+        resolve: () => {
+          cleanup()
+          resolve()
+        },
+        reject: (error: Error) => {
+          cleanup()
+          reject(error)
+        },
+        settled: false,
+      }
       worker.activeStep = step
 
       const onAbort = () => {
         if (step.settled) return
         step.settled = true
         worker.activeStep = undefined
+        this.clearToolBatchTimer(worker)
+        worker.queuedToolCalls.length = 0
         worker.bridge.cancelAll("Aborted by user.")
+        worker.client.cancel()
+        cleanup()
         reject(new Error("Aborted"))
       }
       signal?.addEventListener("abort", onAbort, { once: true })
@@ -238,11 +293,10 @@ export class AgySessionManager {
       try {
         trigger()
       } catch (error) {
-        signal?.removeEventListener("abort", onAbort)
         if (!step.settled) {
           step.settled = true
           worker.activeStep = undefined
-          reject(error instanceof Error ? error : new Error(String(error)))
+          step.reject(error instanceof Error ? error : new Error(String(error)))
         }
       }
     })

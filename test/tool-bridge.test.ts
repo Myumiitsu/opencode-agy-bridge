@@ -77,6 +77,24 @@ test("OpenCodeToolBridge + stdio MCP shim round-trips tools/list and paused tool
       isError: false,
       content: [{ type: "text", text: "file-contents-ok" }],
     })
+
+    // Verify two concurrent tools/call requests both round-trip cleanly without interfering.
+    const seenIds: string[] = []
+    bridge.setToolCallHandler((event) => {
+      seenIds.push(event.toolCallId)
+      const parsedInput = JSON.parse(event.input) as { path: string }
+      setTimeout(() => {
+        bridge.resolveToolResult(event.toolCallId, `contents:${parsedInput.path}`, false)
+      }, 10)
+    })
+
+    const [resA, resB] = await Promise.all([
+      rpc(4, "tools/call", { name: bridgeToolName, arguments: { path: "a.ts" } }),
+      rpc(5, "tools/call", { name: bridgeToolName, arguments: { path: "b.ts" } }),
+    ])
+    assert.equal(seenIds.length, 2)
+    assert.deepEqual(resA.result, { isError: false, content: [{ type: "text", text: "contents:a.ts" }] })
+    assert.deepEqual(resB.result, { isError: false, content: [{ type: "text", text: "contents:b.ts" }] })
   } finally {
     child.kill()
     await bridge.close()

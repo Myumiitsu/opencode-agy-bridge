@@ -42,6 +42,7 @@ export class AgyAcpClient {
   private sessionId: string | undefined
   private currentModelKey: string | undefined
   private onUpdate: ((event: AcpUpdateEvent) => void) | undefined
+  private stderrTail = ""
   private closed = false
 
   private readonly binaryPath: string
@@ -80,9 +81,17 @@ export class AgyAcpClient {
     const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity })
     rl.on("line", (line) => this.handleLine(line))
 
+    // Always drain stderr into a small ring buffer so the child process can never block on a full pipe.
+    child.stderr.on("data", (chunk: Buffer | string) => {
+      const text = typeof chunk === "string" ? chunk : chunk.toString("utf8")
+      this.stderrTail = (this.stderrTail + text).slice(-4096)
+    })
+
     child.on("exit", (code, signal) => {
       this.closed = true
-      const reason = new Error(`agy acp exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "null"})`)
+      const detail = this.stderrTail.trim().slice(-240)
+      const suffix = detail ? `: ${detail}` : ""
+      const reason = new Error(`agy acp exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "null"})${suffix}`)
       for (const entry of this.pending.values()) {
         entry.reject(reason)
       }
@@ -136,6 +145,16 @@ export class AgyAcpClient {
     this.currentModelKey = key
   }
 
+  cancel(): void {
+    if (this.sessionId && this.isAlive) {
+      this.send({
+        jsonrpc: "2.0",
+        method: "session/cancel",
+        params: { sessionId: this.sessionId },
+      })
+    }
+  }
+
   async prompt(text: string, signal?: AbortSignal): Promise<AcpPromptResult> {
     if (!this.sessionId) throw new Error("ACP session not started")
     if (signal?.aborted) {
@@ -143,13 +162,7 @@ export class AgyAcpClient {
     }
 
     const onAbort = () => {
-      if (this.sessionId && this.isAlive) {
-        this.send({
-          jsonrpc: "2.0",
-          method: "session/cancel",
-          params: { sessionId: this.sessionId },
-        })
-      }
+      this.cancel()
     }
     signal?.addEventListener("abort", onAbort, { once: true })
     try {

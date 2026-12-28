@@ -61,7 +61,7 @@ export async function registerProvider(
         id: providerId,
         name: PROVIDER_NAME,
         activation: "auto",
-        package: PROVIDER_PACKAGE,
+        package: `aisdk:${PROVIDER_PACKAGE}`,
       },
       models: current.catalog.models.map(toOpenCodeModel),
     })

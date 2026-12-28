@@ -29,9 +29,9 @@ export default Plugin.define({
       return refreshing
     }
 
-    // If AGY Bridge is already connected and has no cached models yet, discover them right away.
+    // If AGY Bridge is already connected, refresh in the background so models and auth status stay current.
     const activeConnection = await ctx.integration.connection.active(PROVIDER_ID)
-    if (activeConnection && !provider.hasCachedModels()) {
+    if (activeConnection) {
       void refresh()
     }
 
@@ -54,7 +54,7 @@ export default Plugin.define({
         for await (const event of stream) {
           if (controller.signal.aborted) break
           if (event.type === "credential.switched") {
-            if (event.data.integrationID === PROVIDER_ID) {
+            if (event.data.integrationID === PROVIDER_ID && event.data.credentialID !== null) {
               void refresh()
             }
             continue

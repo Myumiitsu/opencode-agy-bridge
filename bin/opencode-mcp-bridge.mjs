@@ -4,6 +4,7 @@
  * Proxies `tools/list` and `tools/call` over localhost HTTP to the OpenCode AGY Bridge plugin,
  * so OpenCode itself enforces permissions and executes all workspace + user MCP tools.
  */
+import http from "node:http"
 import readline from "node:readline"
 
 const BRIDGE_URL = process.env.OPENCODE_AGY_BRIDGE_URL
@@ -18,20 +19,46 @@ function send(message) {
   process.stdout.write(`${JSON.stringify(message)}\n`)
 }
 
-async function postBridge(path, payload) {
-  const response = await fetch(`${BRIDGE_URL}${path}`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      authorization: `Bearer ${BRIDGE_TOKEN}`,
-    },
-    body: JSON.stringify(payload ?? {}),
+function postBridge(path, payload) {
+  return new Promise((resolve, reject) => {
+    const target = new URL(path, BRIDGE_URL)
+    const body = Buffer.from(JSON.stringify(payload ?? {}), "utf8")
+    const req = http.request(
+      {
+        hostname: target.hostname,
+        port: target.port,
+        path: `${target.pathname}${target.search}`,
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "content-length": String(body.byteLength),
+          authorization: `Bearer ${BRIDGE_TOKEN}`,
+        },
+        // Disable socket timeout so long-running OpenCode tools or permission prompts never time out prematurely.
+        timeout: 0,
+      },
+      (res) => {
+        const chunks = []
+        res.on("data", (chunk) => chunks.push(chunk))
+        res.on("end", () => {
+          const text = Buffer.concat(chunks).toString("utf8")
+          const status = res.statusCode ?? 0
+          if (status < 200 || status >= 300) {
+            reject(new Error(`Bridge HTTP ${status}: ${text.slice(0, 300)}`))
+            return
+          }
+          try {
+            resolve(text ? JSON.parse(text) : {})
+          } catch (error) {
+            reject(error instanceof Error ? error : new Error(String(error)))
+          }
+        })
+      },
+    )
+    req.setTimeout(0)
+    req.on("error", reject)
+    req.end(body)
   })
-  if (!response.ok) {
-    const text = await response.text().catch(() => "")
-    throw new Error(`Bridge HTTP ${response.status}: ${text.slice(0, 300)}`)
-  }
-  return response.json()
 }
 
 async function handleRequest(msg) {

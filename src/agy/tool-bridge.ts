@@ -3,6 +3,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { fileURLToPath } from "node:url"
 import type { LanguageModelV3FunctionTool } from "@ai-sdk/provider"
 import { MCP_SERVER_NAME } from "../constants.ts"
+import { ToolOutputStore } from "./tool-output.ts"
 
 export interface McpToolDefinition {
   readonly name: string
@@ -86,8 +87,26 @@ function summarizeDescription(description?: string): string {
  * prevents parameter-name guessing errors (e.g., `filePath` vs `path`) on the first call.
  */
 export function formatToolCatalogForPrompt(tools: readonly LanguageModelV3FunctionTool[]): string {
-  if (tools.length === 0) return ""
-  const lines: string[] = []
+  return [...toolCatalogLines(tools).values()].join("\n")
+}
+
+/** Renders only what differs from the catalog the worker already holds in its context. */
+export function formatToolCatalogChanges(
+  previous: readonly LanguageModelV3FunctionTool[],
+  next: readonly LanguageModelV3FunctionTool[],
+): string {
+  const before = toolCatalogLines(previous)
+  const after = toolCatalogLines(next)
+  const changed = [...after].filter(([name, line]) => before.get(name) !== line).map(([, line]) => line)
+  const removed = [...before.keys()].filter((name) => !after.has(name))
+  const sections: string[] = []
+  if (changed.length > 0) sections.push(`Added or changed:\n${changed.join("\n")}`)
+  if (removed.length > 0) sections.push(`No longer available: ${removed.map((name) => `\`${name}\``).join(", ")}`)
+  return sections.join("\n")
+}
+
+function toolCatalogLines(tools: readonly LanguageModelV3FunctionTool[]): Map<string, string> {
+  const lines = new Map<string, string>()
   for (const tool of tools) {
     const bridgeName = toBridgeToolName(tool.name)
     const schema = (tool.inputSchema ?? {}) as Record<string, unknown>
@@ -106,9 +125,9 @@ export function formatToolCatalogForPrompt(tools: readonly LanguageModelV3Functi
       .map((key) => `${key}${reqSet.has(key) ? "" : "?"}: ${formatSchemaType(props[key], 0)}`)
       .join(", ")
     const summary = summarizeDescription(tool.description)
-    lines.push(summary ? `- \`${bridgeName}(${params})\` — ${summary}` : `- \`${bridgeName}(${params})\``)
+    lines.set(bridgeName, summary ? `- \`${bridgeName}(${params})\` — ${summary}` : `- \`${bridgeName}(${params})\``)
   }
-  return lines.join("\n")
+  return lines
 }
 
 export function computeToolCatalogSignature(tools: readonly LanguageModelV3FunctionTool[]): string {
@@ -136,6 +155,7 @@ export class OpenCodeToolBridge {
   private port = 0
   private tools: readonly LanguageModelV3FunctionTool[] = []
   private pending = new Map<string, PendingCall>()
+  private readonly outputs = new ToolOutputStore()
   private onToolCall: ((event: BridgedToolCallEvent) => void) | undefined
 
   get url(): string {
@@ -175,7 +195,7 @@ export class OpenCodeToolBridge {
     this.pending.delete(toolCallId)
     call.resolve({
       isError,
-      content: [{ type: "text", text }],
+      content: [{ type: "text", text: this.outputs.fit(text) }],
     })
     return true
   }
@@ -213,6 +233,7 @@ export class OpenCodeToolBridge {
 
   async close(): Promise<void> {
     this.cancelAll("Session closed.")
+    this.outputs.clear()
     const server = this.server
     this.server = undefined
     if (!server) return

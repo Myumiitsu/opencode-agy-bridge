@@ -1,15 +1,18 @@
 import { readFileSync } from "node:fs"
-import type { LanguageModelV3FunctionTool, LanguageModelV3Prompt } from "@ai-sdk/provider"
+import type { LanguageModelV3FunctionTool, LanguageModelV3Prompt, LanguageModelV3ToolResultPart } from "@ai-sdk/provider"
 import type { AgyPluginOptions, EffortLevel } from "../constants.ts"
 import { AgyAcpClient, type AcpContentBlock, type AcpPromptResult, type AcpUsage } from "./acp-client.ts"
 import { resolveAgyBinary } from "./binary.ts"
 import { resolveAgyModelId, type CatalogModel } from "./catalog.ts"
 import {
   computeToolCatalogSignature,
+  formatToolCatalogChanges,
   formatToolCatalogForPrompt,
   OpenCodeToolBridge,
+  toBridgeToolName,
   type BridgedToolCallEvent,
 } from "./tool-bridge.ts"
+import { MAX_INLINE_RESULT_BYTES } from "./tool-output.ts"
 
 export type StepEvent =
   | { readonly type: "text-delta"; readonly text: string }
@@ -41,15 +44,36 @@ interface WorkerEntry {
   readonly bridge: OpenCodeToolBridge
   inFlightTurn: Promise<AcpPromptResult> | undefined
   activeStep: ActiveStep | undefined
+  cumulativeTurnUsage: AcpUsage | undefined
+  pendingStepUsage: AcpUsage | undefined
+  /** Last measured context size, for steps that get no usage event of their own. */
+  lastContextUsed: number | undefined
   queuedToolCalls: BridgedToolCallEvent[]
   toolBatchTimer: ReturnType<typeof setTimeout> | undefined
   idleTimer: ReturnType<typeof setTimeout> | undefined
   initializedWithPrompt: boolean
   lastToolCatalogSignature: string
+  lastTools: readonly LanguageModelV3FunctionTool[]
+  /** Size of the history in OpenCode's previous request. */
+  lastHistoryChars: number
+  /** History OpenCode has since pruned or compressed, but which `agy` still holds. */
+  staleHistoryChars: number
 }
 
 const DEFAULT_IDLE_MS = 10 * 60_000
 const TOOL_BATCH_WINDOW_MS = 15
+
+/** Ignore small shrinkage, such as reminders that plugins add to one request and drop from the next. */
+const MIN_HISTORY_DROP_CHARS = 4_000
+/** Rebuild once `agy` holds roughly 10K stale tokens that make up at least a fifth of its history. */
+const REBUILD_STALE_CHARS = 40_000
+const REBUILD_STALE_RATIO = 0.2
+
+/** Limits for replaying older tool activity. The newest tool results are always replayed in full. */
+const REPLAY_TOOL_INPUT_CHARS = 2_000
+const REPLAY_TOOL_RESULT_CHARS = 8_000
+/** `agy acp` truncates a single `<USER_REQUEST>` past 64 KiB, which clips the latest user message at the end. */
+const MAX_INITIAL_PROMPT_BYTES = 60_000
 
 /**
  * Coordinates long-lived `agy acp` workers per OpenCode session so multi-step tool calls
@@ -100,12 +124,35 @@ export class AgySessionManager {
       worker = await this.createWorker(request.sessionID, binary, request.tools)
     }
 
+    const toolResults = extractTrailingToolResults(request.prompt)
+    const canResume =
+      worker.inFlightTurn !== undefined &&
+      (worker.bridge.hasPending() || worker.queuedToolCalls.length > 0) &&
+      toolResults.length > 0
+
+    // `agy` keeps its own copy of the conversation, so history that OpenCode compresses or prunes
+    // stays in `agy`'s context until the worker is replaced and seeded with the shorter history.
+    const historyChars = estimateHistoryChars(request.prompt)
+    const staleChars = nextStaleHistoryChars(worker.staleHistoryChars, worker.lastHistoryChars, historyChars)
+    const needsRebuild =
+      shouldRebuildForStaleHistory(staleChars, historyChars) ||
+      (worker.inFlightTurn !== undefined && !canResume) ||
+      // Tool results with no paused call to receive them would otherwise be lost.
+      (worker.initializedWithPrompt && !canResume && toolResults.length > 0)
+
+    if (needsRebuild) {
+      await this.retire(request.sessionID)
+      worker = await this.createWorker(request.sessionID, binary, request.tools)
+    } else {
+      worker.staleHistoryChars = staleChars
+    }
+    worker.lastHistoryChars = historyChars
+
     this.clearIdleTimer(worker)
     worker.bridge.setTools(request.tools)
 
     // Case 1: Resuming an in-flight ACP turn with new OpenCode tool-results.
-    const toolResults = extractTrailingToolResults(request.prompt)
-    if (worker.inFlightTurn && (worker.bridge.hasPending() || worker.queuedToolCalls.length > 0) && toolResults.length > 0) {
+    if (canResume && !needsRebuild) {
       await this.runStep(worker, request.emit, request.signal, () => {
         for (const result of toolResults) {
           worker!.bridge.resolveToolResult(result.toolCallId, result.text, result.isError)
@@ -117,13 +164,6 @@ export class AgySessionManager {
       return
     }
 
-    // If a stale in-flight turn exists without matching tool results, reset the worker cleanly.
-    if (worker.inFlightTurn) {
-      await this.retire(request.sessionID)
-      worker = await this.createWorker(request.sessionID, binary, request.tools)
-      worker.bridge.setTools(request.tools)
-    }
-
     await worker.client.ensureModel(agyModelId, effort)
     const toolSig = computeToolCatalogSignature(request.tools)
     const toolsChanged = worker.initializedWithPrompt && toolSig !== worker.lastToolCatalogSignature
@@ -132,28 +172,41 @@ export class AgySessionManager {
       worker.initializedWithPrompt,
       request.tools,
       toolsChanged,
+      worker.lastTools,
     )
     worker.initializedWithPrompt = true
     worker.lastToolCatalogSignature = toolSig
+    worker.lastTools = request.tools
 
     await this.runStep(worker, request.emit, request.signal, () => {
+      worker!.cumulativeTurnUsage = undefined
+      worker!.pendingStepUsage = undefined
       const turn = worker!.client.prompt(promptBlocks, request.signal)
       worker!.inFlightTurn = turn
       turn.then(
         (result) => {
           worker!.inFlightTurn = undefined
+          const finalDelta = diffTurnUsage(worker!.cumulativeTurnUsage, result.usage)
+          if (result.usage) {
+            worker!.cumulativeTurnUsage = mergeAcpUsage(worker!.cumulativeTurnUsage, result.usage)
+          }
           const step = worker!.activeStep
           if (step && !step.settled) {
             step.settled = true
             worker!.activeStep = undefined
             const reason = result.stopReason === "max_tokens" ? "length" : "stop"
-            step.emit({ type: "finish", reason, usage: mergeAcpUsage(step.latestUsage, result.usage) })
+            const measured = accumulateStepUsage(step.latestUsage, finalDelta)
+            step.emit({ type: "finish", reason, usage: stepUsageOrCarried(measured, worker!.lastContextUsed) })
             step.resolve()
           }
+          worker!.cumulativeTurnUsage = undefined
+          worker!.pendingStepUsage = undefined
           this.scheduleIdle(request.sessionID!, worker!)
         },
         (error) => {
           worker!.inFlightTurn = undefined
+          worker!.cumulativeTurnUsage = undefined
+          worker!.pendingStepUsage = undefined
           const err = error instanceof Error ? error : new Error(String(error))
           const step = worker!.activeStep
           if (step && !step.settled) {
@@ -180,6 +233,8 @@ export class AgySessionManager {
     this.clearIdleTimer(worker)
     this.clearToolBatchTimer(worker)
     worker.queuedToolCalls.length = 0
+    // Cancel first so releasing paused tool calls cannot start another model request.
+    if (worker.inFlightTurn) worker.client.cancel()
     worker.bridge.cancelAll("Session retired.")
     await Promise.allSettled([worker.client.stop(), worker.bridge.close()])
   }
@@ -204,20 +259,35 @@ export class AgySessionManager {
       bridge,
       inFlightTurn: undefined,
       activeStep: undefined,
+      cumulativeTurnUsage: undefined,
+      pendingStepUsage: undefined,
+      lastContextUsed: undefined,
       queuedToolCalls: [],
       toolBatchTimer: undefined,
       idleTimer: undefined,
       initializedWithPrompt: false,
       lastToolCatalogSignature: "",
+      lastTools: [],
+      lastHistoryChars: 0,
+      staleHistoryChars: 0,
     }
 
     client.setUpdateHandler((event) => {
-      const step = worker.activeStep
-      if (!step || step.settled) return
       if (event.type === "usage") {
-        step.latestUsage = mergeAcpUsage(step.latestUsage, event.usage)
+        if (event.usage.contextUsed) worker.lastContextUsed = event.usage.contextUsed
+        const delta = diffTurnUsage(worker.cumulativeTurnUsage, event.usage)
+        worker.cumulativeTurnUsage = mergeAcpUsage(worker.cumulativeTurnUsage, event.usage)
+        if (!delta) return
+        const step = worker.activeStep
+        if (step && !step.settled) {
+          step.latestUsage = accumulateStepUsage(step.latestUsage, delta)
+        } else {
+          worker.pendingStepUsage = accumulateStepUsage(worker.pendingStepUsage, delta)
+        }
         return
       }
+      const step = worker.activeStep
+      if (!step || step.settled) return
       step.emit(event)
     })
 
@@ -259,7 +329,11 @@ export class AgySessionManager {
         input: call.input,
       })
     }
-    step.emit({ type: "finish", reason: "tool-calls", usage: step.latestUsage })
+    step.emit({
+      type: "finish",
+      reason: "tool-calls",
+      usage: stepUsageOrCarried(step.latestUsage, worker.lastContextUsed),
+    })
     step.resolve()
   }
 
@@ -294,9 +368,10 @@ export class AgySessionManager {
           cleanup()
           reject(error)
         },
-        latestUsage: undefined,
+        latestUsage: worker.pendingStepUsage,
         settled: false,
       }
+      worker.pendingStepUsage = undefined
       worker.activeStep = step
 
       const onAbort = () => {
@@ -363,6 +438,8 @@ export class AgySessionManager {
 
   private scheduleIdle(sessionID: string, worker: WorkerEntry): void {
     this.clearIdleTimer(worker)
+    // A replaced worker can still settle its last turn; it must not retire its successor.
+    if (this.workers.get(sessionID) !== worker) return
     const timeoutMs = this.options.idleTimeoutMs ?? DEFAULT_IDLE_MS
     worker.idleTimer = setTimeout(() => {
       void this.retire(sessionID)
@@ -385,32 +462,72 @@ export function extractTrailingToolResults(prompt: LanguageModelV3Prompt): Extra
     const msgResults: ExtractedToolResult[] = []
     for (const part of msg.content) {
       if (part.type !== "tool-result") continue
-      const output = part.output
-      let text = ""
-      let isError = false
-      if (output.type === "text") {
-        text = output.value
-      } else if (output.type === "error-text") {
-        text = output.value
-        isError = true
-      } else if (output.type === "json") {
-        text = JSON.stringify(output.value)
-      } else if (output.type === "error-json") {
-        text = JSON.stringify(output.value)
-        isError = true
-      } else if (output.type === "execution-denied") {
-        text = output.reason ?? "Tool execution denied by user."
-        isError = true
-      } else if (output.type === "content") {
-        text = output.value
-          .map((item) => (item.type === "text" ? item.text : `[${item.type}]`))
-          .join("\n")
-      }
-      msgResults.push({ toolCallId: part.toolCallId, text, isError })
+      msgResults.push({ toolCallId: part.toolCallId, ...renderToolOutput(part.output) })
     }
     results.unshift(...msgResults)
   }
   return results
+}
+
+function renderToolOutput(output: LanguageModelV3ToolResultPart["output"]): { text: string; isError: boolean } {
+  switch (output.type) {
+    case "text":
+      return { text: output.value, isError: false }
+    case "error-text":
+      return { text: output.value, isError: true }
+    case "json":
+      return { text: JSON.stringify(output.value), isError: false }
+    case "error-json":
+      return { text: JSON.stringify(output.value), isError: true }
+    case "execution-denied":
+      return { text: output.reason ?? "Tool execution denied by user.", isError: true }
+    case "content":
+      return {
+        text: output.value.map((item) => (item.type === "text" ? item.text : `[${item.type}]`)).join("\n"),
+        isError: false,
+      }
+    default:
+      return { text: "", isError: false }
+  }
+}
+
+function renderToolInput(input: unknown): string {
+  return typeof input === "string" ? input : (JSON.stringify(input) ?? "")
+}
+
+/**
+ * Approximate text size of the conversation as `agy` holds it: tool results are capped at the inline
+ * limit, and system messages and attachments are excluded.
+ */
+export function estimateHistoryChars(prompt: LanguageModelV3Prompt): number {
+  let total = 0
+  for (const msg of prompt) {
+    if (msg.role === "system") continue
+    for (const part of msg.content) {
+      if (part.type === "text") total += part.text.length
+      else if (part.type === "tool-call") total += renderToolInput(part.input).length
+      else if (part.type === "tool-result") {
+        total += Math.min(renderToolOutput(part.output).text.length, MAX_INLINE_RESULT_BYTES)
+      }
+    }
+  }
+  return total
+}
+
+export function nextStaleHistoryChars(stale: number, previousChars: number, currentChars: number): number {
+  const drop = previousChars - currentChars
+  return drop >= MIN_HISTORY_DROP_CHARS ? stale + drop : stale
+}
+
+export function shouldRebuildForStaleHistory(stale: number, currentChars: number): boolean {
+  return stale >= REBUILD_STALE_CHARS && stale >= (currentChars + stale) * REBUILD_STALE_RATIO
+}
+
+function truncateMiddle(text: string, limit: number): string {
+  if (text.length <= limit) return text
+  const head = Math.ceil(limit * 0.7)
+  const tail = limit - head
+  return `${text.slice(0, head)}\n[... ${text.length - limit} characters omitted from replay; run the tool again if needed ...]\n${text.slice(-tail)}`
 }
 
 function mergeAcpUsage(prev: AcpUsage | undefined, next: AcpUsage | undefined): AcpUsage | undefined {
@@ -428,11 +545,87 @@ function mergeAcpUsage(prev: AcpUsage | undefined, next: AcpUsage | undefined): 
   }
 }
 
+function deltaCounter(next: number | undefined, prev: number | undefined): number | undefined {
+  if (next === undefined) return undefined
+  return Math.max(0, next - (prev ?? 0))
+}
+
+function sumCounter(prev: number | undefined, next: number | undefined): number | undefined {
+  if (prev === undefined) return next
+  if (next === undefined) return prev
+  return prev + next
+}
+
+/**
+ * `agy acp` reports cumulative `turnUsage` across all LLM steps inside a single `session/prompt`
+ * turn (including tool-call rounds), while `contextUsed` is point-in-time. Subtracting the
+ * previous cumulative snapshot yields the true single-step token usage for OpenCode's meter.
+ */
+export function diffTurnUsage(
+  prevCumulative: AcpUsage | undefined,
+  nextCumulative: AcpUsage | undefined,
+): AcpUsage | undefined {
+  if (!nextCumulative) return undefined
+  if (!prevCumulative) return nextCumulative
+
+  const inputTokens = deltaCounter(nextCumulative.inputTokens, prevCumulative.inputTokens)
+  const outputTokens = deltaCounter(nextCumulative.outputTokens, prevCumulative.outputTokens)
+  const cachedReadTokens = deltaCounter(nextCumulative.cachedReadTokens, prevCumulative.cachedReadTokens)
+  const cachedWriteTokens = deltaCounter(nextCumulative.cachedWriteTokens, prevCumulative.cachedWriteTokens)
+  const thoughtTokens = deltaCounter(nextCumulative.thoughtTokens, prevCumulative.thoughtTokens)
+  const totalTokens = deltaCounter(nextCumulative.totalTokens, prevCumulative.totalTokens)
+
+  const hasPositiveDelta =
+    (inputTokens ?? 0) > 0 ||
+    (outputTokens ?? 0) > 0 ||
+    (cachedReadTokens ?? 0) > 0 ||
+    (cachedWriteTokens ?? 0) > 0 ||
+    (thoughtTokens ?? 0) > 0 ||
+    (totalTokens ?? 0) > 0
+
+  if (!hasPositiveDelta) return undefined
+
+  return {
+    inputTokens,
+    outputTokens,
+    cachedReadTokens,
+    cachedWriteTokens,
+    thoughtTokens,
+    totalTokens,
+    contextUsed: nextCumulative.contextUsed ?? prevCumulative.contextUsed,
+    contextSize: nextCumulative.contextSize ?? prevCumulative.contextSize,
+  }
+}
+
+/**
+ * Combines multiple internal LLM-call deltas that occur within a single OpenCode step
+ * (e.g. if `agy` retries after a rejected built-in tool). Keeps the latest LLM call's
+ * input/context counts so the context meter reflects actual occupancy, while summing outputs.
+ */
+export function accumulateStepUsage(
+  prev: AcpUsage | undefined,
+  next: AcpUsage | undefined,
+): AcpUsage | undefined {
+  if (!prev) return next
+  if (!next) return prev
+  return {
+    inputTokens: next.inputTokens ?? prev.inputTokens,
+    cachedReadTokens: next.cachedReadTokens ?? prev.cachedReadTokens,
+    cachedWriteTokens: next.cachedWriteTokens ?? prev.cachedWriteTokens,
+    outputTokens: sumCounter(prev.outputTokens, next.outputTokens),
+    thoughtTokens: sumCounter(prev.thoughtTokens, next.thoughtTokens),
+    totalTokens: next.totalTokens ?? prev.totalTokens,
+    contextUsed: next.contextUsed ?? prev.contextUsed,
+    contextSize: next.contextSize ?? prev.contextSize,
+  }
+}
+
 export function formatPromptForAgy(
   prompt: LanguageModelV3Prompt,
   sessionAlreadyInitialized: boolean,
   toolsOrHasTools: boolean | readonly LanguageModelV3FunctionTool[],
   toolsChanged = false,
+  previousTools: readonly LanguageModelV3FunctionTool[] = [],
 ): AcpContentBlock[] {
   const blocks: AcpContentBlock[] = []
   const tools = Array.isArray(toolsOrHasTools) ? toolsOrHasTools : []
@@ -456,7 +649,7 @@ export function formatPromptForAgy(
       blocks.push({ type: "text", text: toolGuide })
     }
   } else if (toolsChanged && tools.length > 0) {
-    const catalog = formatToolCatalogForPrompt(tools)
+    const catalog = formatToolCatalogChanges(previousTools, tools)
     if (catalog) {
       blocks.push({
         type: "text",
@@ -477,32 +670,123 @@ export function formatPromptForAgy(
     return coalesceTextBlocks(blocks)
   }
 
-  // First turn in this ACP worker: include prior non-system turns if resuming/switching mid-session.
+  // First turn in this ACP worker: replay earlier turns when resuming, switching or rebuilding mid-session.
   const nonSystem = prompt.filter((msg) => msg.role !== "system")
-  if (nonSystem.length === 1 && nonSystem[0]?.role === "user") {
-    blocks.push(...renderUserBlocks(nonSystem[0].content))
-  } else if (nonSystem.length > 0) {
-    for (const msg of nonSystem) {
-      if (msg.role === "user") {
-        const userBlocks = renderUserBlocks(msg.content)
-        if (userBlocks.length === 0) continue
-        const first = userBlocks[0]!
-        if (first.type === "text") {
-          blocks.push({ type: "text", text: `User:\n${first.text}` }, ...userBlocks.slice(1))
-        } else {
-          blocks.push({ type: "text", text: "User:" }, ...userBlocks)
-        }
-      } else if (msg.role === "assistant") {
-        const text = msg.content
-          .map((part) => (part.type === "text" ? part.text : ""))
-          .filter(Boolean)
-          .join("\n")
-        if (text) blocks.push({ type: "text", text: `Assistant:\n${text}` })
-      }
+  const last = nonSystem[nonSystem.length - 1]
+  const history = last?.role === "user" ? nonSystem.slice(0, -1) : nonSystem
+  const suffixBlocks: AcpContentBlock[] =
+    last?.role === "user"
+      ? renderUserBlocks(last.content)
+      : last
+        ? [
+            {
+              type: "text",
+              text: "Continue the user's latest request from where this record ends. Do not repeat completed work.",
+            },
+          ]
+        : []
+
+  if (history.length > 0) {
+    const historyOpen =
+      "<opencode_history>\nRecord of the conversation so far, including tools already run. Make new tool calls through MCP, never by writing them in this format."
+    const historyClose = "</opencode_history>"
+    const overheadBytes =
+      textBlocksByteLength(blocks) +
+      textBlocksByteLength(suffixBlocks) +
+      Buffer.byteLength(historyOpen) +
+      Buffer.byteLength(historyClose) +
+      128
+    const historyBudget = Math.max(0, MAX_INITIAL_PROMPT_BYTES - overheadBytes)
+    const historyBlocks = renderHistoryBlocks(history, historyBudget)
+    if (historyBlocks.length > 0) {
+      blocks.push({ type: "text", text: historyOpen })
+      blocks.push(...historyBlocks)
+      blocks.push({ type: "text", text: historyClose })
     }
   }
+  blocks.push(...suffixBlocks)
 
   return coalesceTextBlocks(blocks)
+}
+
+function textBlocksByteLength(blocks: readonly AcpContentBlock[]): number {
+  let total = 0
+  for (const block of blocks) {
+    if (block.type === "text" && block.text) {
+      total += Buffer.byteLength(block.text) + 2
+    }
+  }
+  return total
+}
+
+function renderHistoryBlocks(history: LanguageModelV3Prompt, maxBytes: number): AcpContentBlock[] {
+  const entries: AcpContentBlock[][] = []
+  let trailingToolStart = history.length
+  while (trailingToolStart > 0 && history[trailingToolStart - 1]!.role === "tool") trailingToolStart--
+
+  history.forEach((msg, index) => {
+    if (msg.role === "user") {
+      const userBlocks = renderUserBlocks(msg.content)
+      if (userBlocks.length > 0) entries.push([{ type: "text", text: "User:" }, ...userBlocks])
+      return
+    }
+    if (msg.role === "system") return
+    const entry: AcpContentBlock[] = []
+    for (const part of msg.content) {
+      if (part.type === "text" && part.text) {
+        entry.push({ type: "text", text: `Assistant:\n${part.text}` })
+      } else if (part.type === "tool-call") {
+        const input = truncateMiddle(renderToolInput(part.input), REPLAY_TOOL_INPUT_CHARS)
+        entry.push({ type: "text", text: `Tool called: ${toBridgeToolName(part.toolName)} (${part.toolCallId})\n${input}` })
+      } else if (part.type === "tool-result") {
+        const { text, isError } = renderToolOutput(part.output)
+        const body = index >= trailingToolStart ? text : truncateMiddle(text, REPLAY_TOOL_RESULT_CHARS)
+        entry.push({ type: "text", text: `Tool ${isError ? "error" : "result"} (${part.toolCallId}):\n${body}` })
+      }
+    }
+    if (entry.length > 0) entries.push(entry)
+  })
+
+  if (entries.length === 0) return []
+
+  const kept: AcpContentBlock[][] = []
+  let usedBytes = 0
+  let omittedCount = 0
+
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i]!
+    const entryBytes = textBlocksByteLength(entry)
+    if (usedBytes + entryBytes <= maxBytes) {
+      kept.push(entry)
+      usedBytes += entryBytes
+      continue
+    }
+    if (kept.length === 0 && maxBytes >= 512) {
+      // Even the single newest history entry exceeds the budget; trim its text so the latest user message stays intact.
+      const perBlockLimit = Math.max(256, Math.floor((maxBytes - 128) / Math.max(1, entry.length)))
+      const trimmedEntry = entry.map((block) =>
+        block.type === "text" ? { type: "text" as const, text: truncateMiddle(block.text, perBlockLimit) } : block,
+      )
+      kept.push(trimmedEntry)
+      omittedCount = i
+      break
+    }
+    omittedCount = i + 1
+    break
+  }
+
+  kept.reverse()
+  const blocks: AcpContentBlock[] = []
+  if (omittedCount > 0) {
+    blocks.push({
+      type: "text",
+      text: `[... ${omittedCount} earlier history message(s) omitted to stay within agy's prompt limit ...]`,
+    })
+  }
+  for (const entry of kept) {
+    blocks.push(...entry)
+  }
+  return blocks
 }
 
 function coalesceTextBlocks(blocks: readonly AcpContentBlock[]): AcpContentBlock[] {
@@ -616,4 +900,25 @@ function renderUserBlocks(
 
   flushText()
   return blocks
+}
+
+/**
+ * `agy` can request several tool rounds from one model call, so some OpenCode steps have no
+ * usage of their own. Report the unchanged context size as cached input for those steps;
+ * a finish without tokens leaves OpenCode's context meter with nothing to show.
+ */
+export function stepUsageOrCarried(
+  measured: AcpUsage | undefined,
+  lastContextUsed: number | undefined,
+): AcpUsage | undefined {
+  if (measured || !lastContextUsed) return measured
+  return {
+    inputTokens: 0,
+    outputTokens: 0,
+    cachedReadTokens: lastContextUsed,
+    cachedWriteTokens: 0,
+    thoughtTokens: 0,
+    totalTokens: lastContextUsed,
+    contextUsed: lastContextUsed,
+  }
 }

@@ -5,7 +5,7 @@ import type { AgyPluginOptions } from "../constants.ts"
 
 export interface ResolvedBinary {
   readonly path: string
-  readonly source: "option" | "env" | "path" | "standard" | "fallback"
+  readonly source: "option" | "env" | "path" | "standard"
 }
 
 function isExecutable(candidate: string): boolean {
@@ -51,19 +51,6 @@ export function resolveAgyBinary(
     if (isExecutable(candidate)) {
       return { path: candidate, source: "standard" }
     }
-  }
-
-  const migrationFallback = join(
-    home,
-    "Library",
-    "Application Support",
-    "Antigravity Picker 2.6.6",
-    "bridge",
-    "cli-check",
-    "agy",
-  )
-  if (isExecutable(migrationFallback)) {
-    return { path: migrationFallback, source: "fallback" }
   }
 
   return undefined

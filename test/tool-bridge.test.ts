@@ -1,8 +1,10 @@
 import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
+import { existsSync, readFileSync } from "node:fs"
 import readline from "node:readline"
 import test from "node:test"
 import { OpenCodeToolBridge } from "../src/agy/tool-bridge.ts"
+import { MAX_INLINE_RESULT_BYTES, ToolOutputStore } from "../src/agy/tool-output.ts"
 
 test("OpenCodeToolBridge + stdio MCP shim round-trips tools/list and paused tools/call", async () => {
   const bridge = new OpenCodeToolBridge()
@@ -102,4 +104,31 @@ test("OpenCodeToolBridge + stdio MCP shim round-trips tools/list and paused tool
     child.kill()
     await bridge.close()
   }
+})
+
+test("oversized tool results become a preview with a full copy that is removed on close", () => {
+  const store = new ToolOutputStore()
+  const small = "x".repeat(MAX_INLINE_RESULT_BYTES)
+  assert.equal(store.fit(small), small)
+
+  const large = Array.from({ length: 5_000 }, (_, i) => `line ${i + 1} é`).join("\n")
+  const fitted = store.fit(large)
+  assert.ok(Buffer.byteLength(fitted) <= MAX_INLINE_RESULT_BYTES)
+  assert.ok(fitted.startsWith("line 1 é\nline 2 é\n"))
+  assert.ok(fitted.endsWith("line 5000 é"))
+  assert.doesNotMatch(fitted, /\uFFFD/)
+
+  const path = fitted.match(/Full output: (.+?) \(omitted part starts near line (\d+)\)/)
+  assert.ok(path)
+  assert.equal(readFileSync(path[1]!, "utf8"), large)
+  // The named line is the first one missing from the preview.
+  assert.ok(fitted.includes(`line ${Number(path[2]) - 1} é\n`))
+  assert.ok(!fitted.includes(`line ${path[2]} é\n`))
+
+  const singleLine = store.fit("é".repeat(20_000))
+  assert.ok(Buffer.byteLength(singleLine) <= MAX_INLINE_RESULT_BYTES)
+  assert.doesNotMatch(singleLine, /\uFFFD/)
+
+  store.clear()
+  assert.equal(existsSync(path[1]!), false)
 })

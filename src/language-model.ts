@@ -25,13 +25,19 @@ const EMPTY_USAGE: LanguageModelV3Usage = {
 export function toLanguageModelUsage(usage?: AcpUsage): LanguageModelV3Usage {
   if (!usage) return EMPTY_USAGE
 
-  const inputTotal = usage.inputTokens ?? usage.contextUsed
+  // In `agy acp`, `inputTokens` is non-cached input tokens (separate from cachedReadTokens/cachedWriteTokens).
   const cacheRead = usage.cachedReadTokens
   const cacheWrite = usage.cachedWriteTokens
   const noCache =
-    inputTotal !== undefined
-      ? Math.max(0, inputTotal - (cacheRead ?? 0) - (cacheWrite ?? 0))
-      : undefined
+    usage.inputTokens !== undefined
+      ? usage.inputTokens
+      : usage.contextUsed !== undefined
+        ? Math.max(0, usage.contextUsed - (cacheRead ?? 0) - (cacheWrite ?? 0) - (usage.outputTokens ?? 0))
+        : undefined
+  const hasInputComponent = noCache !== undefined || cacheRead !== undefined || cacheWrite !== undefined
+  const inputTotal = hasInputComponent
+    ? (noCache ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0)
+    : undefined
 
   const outputTotal = usage.outputTokens
   const reasoning = usage.thoughtTokens

@@ -10,7 +10,9 @@ No forked OpenCode core, no separate background daemon, and no custom tool wrapp
 2. **Dynamic model & effort discovery (`agy models`)**: Discovers your entitled models from your local `agy` CLI and groups them by model family with native OpenCode effort variants (`low`, `medium`, `high`, `xhigh`, `max`).
 3. **ACP `LanguageModelV3` bridge (`agy acp`)**: Streams turns through `agy`'s official Agent Client Protocol (`agy acp --sandbox`) while exposing OpenCode's tools (including all your MCP servers) through a per-session local MCP bridge with parallel tool-call batching and an inline compact `<opencode_tools>` parameter catalog (preventing lazy-MCP parameter-name guessing errors). Built-in `agy` tools are rejected so OpenCode remains the single authority for tool execution and permissions.
 4. **Multimodal attachments**: Forwards images, audio, and attached text/binary files from OpenCode directly as native ACP `image`, `audio`, and `resource` content blocks.
-5. **Token usage & context meter**: Maps `agy acp` turn and `usage_update` token accounting (input, output, reasoning, and cache read/write tokens) into AI SDK v3 usage so OpenCode's context meter updates live.
+5. **Token usage & context meter**: `agy` reports usage as a running total for the whole turn. The bridge converts it to per-step usage so OpenCode's context meter shows actual occupancy. Steps that get no usage event of their own repeat the last measured context size as cached input, so OpenCode's session token totals can read high.
+6. **Context stays in step with OpenCode**: `agy` keeps its own copy of the conversation. When OpenCode compresses or prunes at least 40,000 characters (roughly 10K tokens) and that is a fifth or more of the history, the bridge replaces the `agy` worker and seeds it with the shorter history, even mid-task. Older tool results are trimmed to 8,000 characters in that replay, and total initial replay size is capped to 60,000 bytes (omitting the oldest messages first) so `agy`'s 64 KiB per-request limit never truncates the latest user message.
+7. **Large tool results**: `agy` hides MCP results over about 10,000 characters and returns only a private file path. The bridge instead sends the beginning and end of any result over 9,500 bytes, plus the path of a full temporary copy that OpenCode's `read` and `grep` can open. Copies are deleted when the worker closes.
 
 > **Terms of Service note:** This plugin only invokes your own locally installed and authenticated `agy` CLI via its official `agy models` and `agy acp` commands. It never extracts, scrapes, or stores OAuth tokens or calls private endpoints directly.
 
@@ -103,11 +105,13 @@ OPENCODE_AGY_TEST_RUNTIME="/path/to/opencode-cli" node --test test/tool-bridge.t
 
 - Requires a locally installed and authenticated `agy` CLI that supports `agy models` and `agy acp`.
 - Model catalog and entitlements are determined by your local `agy` account; if a model is removed from your account, it is kept hidden in the cached catalog rather than deleted.
+- `agy` adds its own instructions to every conversation: about 23K tokens on Gemini and 34K on Claude Sonnet 5.5 when measured in December 2026. The bridge cannot remove them, so set context-pruning thresholds above that baseline.
+- Opening a full copy of a large tool result may trigger OpenCode's external-directory permission prompt, because copies live in the system temporary folder under `opencode/`.
 - Restart OpenCode after updating the local plugin files so the updated module is reloaded.
 
 ## Credits
 
-Created by **Myumiitsu** with AI-assisted development (Gemini 4 Neon via Antigravity / OpenCode; stock-runtime MCP bridge fix by Claude Opus 5.6, Anthropic).
+Created by **Myumiitsu** with AI-assisted development (Gemini 4 Neon via Antigravity / OpenCode; stock-runtime MCP bridge fix and context-growth fixes by Claude Opus 5.6, Anthropic).
 
 ## License
 

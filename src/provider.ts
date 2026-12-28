@@ -27,7 +27,7 @@ function toOpenCodeModel(model: CatalogModel): Model.Info {
     ...defaults,
     name: model.name,
     family: familyPrefix ? Model.Family.make(model.id) : undefined,
-    limit: { context: model.contextWindow ?? 1_000_000, output: 0 },
+    limit: { context: model.contextWindow ?? 1_048_576, output: 65_536 },
     capabilities: { tools: true, input: ["text", "image", "pdf"], output: ["text"] },
     variants: model.efforts.map((effort) => ({
       id: Model.VariantID.make(effort),

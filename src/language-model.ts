@@ -14,11 +14,45 @@ import {
   SESSION_ID_HEADER,
   type EffortLevel,
 } from "./constants.ts"
+import type { AcpUsage } from "./agy/acp-client.ts"
 import type { AgySessionManager, StepEvent } from "./agy/sessions.ts"
 
 const EMPTY_USAGE: LanguageModelV3Usage = {
   inputTokens: { total: undefined, noCache: undefined, cacheRead: undefined, cacheWrite: undefined },
   outputTokens: { total: undefined, text: undefined, reasoning: undefined },
+}
+
+export function toLanguageModelUsage(usage?: AcpUsage): LanguageModelV3Usage {
+  if (!usage) return EMPTY_USAGE
+
+  const inputTotal = usage.inputTokens ?? usage.contextUsed
+  const cacheRead = usage.cachedReadTokens
+  const cacheWrite = usage.cachedWriteTokens
+  const noCache =
+    inputTotal !== undefined
+      ? Math.max(0, inputTotal - (cacheRead ?? 0) - (cacheWrite ?? 0))
+      : undefined
+
+  const outputTotal = usage.outputTokens
+  const reasoning = usage.thoughtTokens
+  const text =
+    outputTotal !== undefined
+      ? Math.max(0, outputTotal - (reasoning ?? 0))
+      : undefined
+
+  return {
+    inputTokens: {
+      total: inputTotal,
+      noCache,
+      cacheRead,
+      cacheWrite,
+    },
+    outputTokens: {
+      total: outputTotal,
+      text,
+      reasoning,
+    },
+  }
 }
 
 export class AgyLanguageModel implements LanguageModelV3 {
@@ -113,7 +147,7 @@ export class AgyLanguageModel implements LanguageModelV3 {
                 unified: event.reason,
                 raw: event.reason === "tool-calls" ? "tool_use" : event.reason,
               },
-              usage: EMPTY_USAGE,
+              usage: toLanguageModelUsage(event.usage),
             })
             return
           }

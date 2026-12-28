@@ -1,15 +1,21 @@
+import { readFileSync } from "node:fs"
 import type { LanguageModelV3FunctionTool, LanguageModelV3Prompt } from "@ai-sdk/provider"
 import type { AgyPluginOptions, EffortLevel } from "../constants.ts"
-import { AgyAcpClient, type AcpPromptResult } from "./acp-client.ts"
+import { AgyAcpClient, type AcpContentBlock, type AcpPromptResult, type AcpUsage } from "./acp-client.ts"
 import { resolveAgyBinary } from "./binary.ts"
 import { resolveAgyModelId, type CatalogModel } from "./catalog.ts"
-import { OpenCodeToolBridge, type BridgedToolCallEvent } from "./tool-bridge.ts"
+import {
+  computeToolCatalogSignature,
+  formatToolCatalogForPrompt,
+  OpenCodeToolBridge,
+  type BridgedToolCallEvent,
+} from "./tool-bridge.ts"
 
 export type StepEvent =
   | { readonly type: "text-delta"; readonly text: string }
   | { readonly type: "reasoning-delta"; readonly text: string }
   | { readonly type: "tool-call"; readonly toolCallId: string; readonly toolName: string; readonly input: string }
-  | { readonly type: "finish"; readonly reason: "stop" | "tool-calls" | "length" }
+  | { readonly type: "finish"; readonly reason: "stop" | "tool-calls" | "length"; readonly usage?: AcpUsage }
   | { readonly type: "error"; readonly error: Error }
 
 export interface SessionRunRequest {
@@ -26,6 +32,7 @@ interface ActiveStep {
   readonly emit: (event: StepEvent) => void
   readonly resolve: () => void
   readonly reject: (error: Error) => void
+  latestUsage: AcpUsage | undefined
   settled: boolean
 }
 
@@ -38,6 +45,7 @@ interface WorkerEntry {
   toolBatchTimer: ReturnType<typeof setTimeout> | undefined
   idleTimer: ReturnType<typeof setTimeout> | undefined
   initializedWithPrompt: boolean
+  lastToolCatalogSignature: string
 }
 
 const DEFAULT_IDLE_MS = 10 * 60_000
@@ -117,11 +125,19 @@ export class AgySessionManager {
     }
 
     await worker.client.ensureModel(agyModelId, effort)
-    const promptText = formatPromptForAgy(request.prompt, worker.initializedWithPrompt, request.tools.length > 0)
+    const toolSig = computeToolCatalogSignature(request.tools)
+    const toolsChanged = worker.initializedWithPrompt && toolSig !== worker.lastToolCatalogSignature
+    const promptBlocks = formatPromptForAgy(
+      request.prompt,
+      worker.initializedWithPrompt,
+      request.tools,
+      toolsChanged,
+    )
     worker.initializedWithPrompt = true
+    worker.lastToolCatalogSignature = toolSig
 
     await this.runStep(worker, request.emit, request.signal, () => {
-      const turn = worker!.client.prompt(promptText, request.signal)
+      const turn = worker!.client.prompt(promptBlocks, request.signal)
       worker!.inFlightTurn = turn
       turn.then(
         (result) => {
@@ -131,7 +147,7 @@ export class AgySessionManager {
             step.settled = true
             worker!.activeStep = undefined
             const reason = result.stopReason === "max_tokens" ? "length" : "stop"
-            step.emit({ type: "finish", reason })
+            step.emit({ type: "finish", reason, usage: mergeAcpUsage(step.latestUsage, result.usage) })
             step.resolve()
           }
           this.scheduleIdle(request.sessionID!, worker!)
@@ -192,11 +208,16 @@ export class AgySessionManager {
       toolBatchTimer: undefined,
       idleTimer: undefined,
       initializedWithPrompt: false,
+      lastToolCatalogSignature: "",
     }
 
     client.setUpdateHandler((event) => {
       const step = worker.activeStep
       if (!step || step.settled) return
+      if (event.type === "usage") {
+        step.latestUsage = mergeAcpUsage(step.latestUsage, event.usage)
+        return
+      }
       step.emit(event)
     })
 
@@ -238,7 +259,7 @@ export class AgySessionManager {
         input: call.input,
       })
     }
-    step.emit({ type: "finish", reason: "tool-calls" })
+    step.emit({ type: "finish", reason: "tool-calls", usage: step.latestUsage })
     step.resolve()
   }
 
@@ -273,6 +294,7 @@ export class AgySessionManager {
           cleanup()
           reject(error)
         },
+        latestUsage: undefined,
         settled: false,
       }
       worker.activeStep = step
@@ -309,15 +331,23 @@ export class AgySessionManager {
     request: SessionRunRequest,
   ): Promise<void> {
     const client = new AgyAcpClient(binaryPath, this.cwd, this.options)
-    client.setUpdateHandler((event) => request.emit(event))
+    let latestUsage: AcpUsage | undefined
+    client.setUpdateHandler((event) => {
+      if (event.type === "usage") {
+        latestUsage = mergeAcpUsage(latestUsage, event.usage)
+        return
+      }
+      request.emit(event)
+    })
     try {
       await client.start([])
       await client.ensureModel(agyModelId, effort)
-      const promptText = formatPromptForAgy(request.prompt, false, false)
-      const result = await client.prompt(promptText, request.signal)
+      const promptBlocks = formatPromptForAgy(request.prompt, false, false)
+      const result = await client.prompt(promptBlocks, request.signal)
       request.emit({
         type: "finish",
         reason: result.stopReason === "max_tokens" ? "length" : "stop",
+        usage: mergeAcpUsage(latestUsage, result.usage),
       })
     } finally {
       await client.stop()
@@ -383,12 +413,30 @@ export function extractTrailingToolResults(prompt: LanguageModelV3Prompt): Extra
   return results
 }
 
+function mergeAcpUsage(prev: AcpUsage | undefined, next: AcpUsage | undefined): AcpUsage | undefined {
+  if (!prev) return next
+  if (!next) return prev
+  return {
+    inputTokens: next.inputTokens ?? prev.inputTokens,
+    outputTokens: next.outputTokens ?? prev.outputTokens,
+    cachedReadTokens: next.cachedReadTokens ?? prev.cachedReadTokens,
+    cachedWriteTokens: next.cachedWriteTokens ?? prev.cachedWriteTokens,
+    thoughtTokens: next.thoughtTokens ?? prev.thoughtTokens,
+    totalTokens: next.totalTokens ?? prev.totalTokens,
+    contextUsed: next.contextUsed ?? prev.contextUsed,
+    contextSize: next.contextSize ?? prev.contextSize,
+  }
+}
+
 export function formatPromptForAgy(
   prompt: LanguageModelV3Prompt,
   sessionAlreadyInitialized: boolean,
-  hasOpenCodeTools: boolean,
-): string {
-  const sections: string[] = []
+  toolsOrHasTools: boolean | readonly LanguageModelV3FunctionTool[],
+  toolsChanged = false,
+): AcpContentBlock[] {
+  const blocks: AcpContentBlock[] = []
+  const tools = Array.isArray(toolsOrHasTools) ? toolsOrHasTools : []
+  const hasOpenCodeTools = Array.isArray(toolsOrHasTools) ? tools.length > 0 : Boolean(toolsOrHasTools)
 
   if (!sessionAlreadyInitialized) {
     const systemTexts = prompt
@@ -397,13 +445,23 @@ export function formatPromptForAgy(
       .filter(Boolean)
 
     if (systemTexts.length > 0) {
-      sections.push(`<opencode_system>\n${systemTexts.join("\n\n")}\n</opencode_system>`)
+      blocks.push({ type: "text", text: `<opencode_system>\n${systemTexts.join("\n\n")}\n</opencode_system>` })
     }
 
     if (hasOpenCodeTools) {
-      sections.push(
-        "Use ONLY the MCP tools provided by the `opencode` MCP server for workspace file access, shell commands, and external MCP integrations. Never use built-in local tools directly.",
-      )
+      const catalog = formatToolCatalogForPrompt(tools)
+      const toolGuide = catalog
+        ? `Use ONLY the MCP tools provided by the \`opencode\` MCP server for workspace file access, shell commands, and external MCP integrations. Never use built-in local tools directly.\n\n<opencode_tools>\nCall these via \`call_mcp_tool\` with \`ServerName: "opencode"\` and \`ToolName: "<name>"\`. Use these exact parameter names directly instead of guessing or reading schema files:\n${catalog}\n</opencode_tools>`
+        : "Use ONLY the MCP tools provided by the `opencode` MCP server for workspace file access, shell commands, and external MCP integrations. Never use built-in local tools directly."
+      blocks.push({ type: "text", text: toolGuide })
+    }
+  } else if (toolsChanged && tools.length > 0) {
+    const catalog = formatToolCatalogForPrompt(tools)
+    if (catalog) {
+      blocks.push({
+        type: "text",
+        text: `<opencode_tools_updated>\nAvailable \`opencode\` MCP tools updated (call via \`call_mcp_tool\` with \`ServerName: "opencode"\`):\n${catalog}\n</opencode_tools_updated>`,
+      })
     }
   }
 
@@ -412,50 +470,150 @@ export function formatPromptForAgy(
     for (let i = prompt.length - 1; i >= 0; i--) {
       const msg = prompt[i]!
       if (msg.role === "user") {
-        const text = renderUserParts(msg.content)
-        if (text) sections.push(text)
+        blocks.push(...renderUserBlocks(msg.content))
         break
       }
     }
-    return sections.join("\n\n")
+    return coalesceTextBlocks(blocks)
   }
 
   // First turn in this ACP worker: include prior non-system turns if resuming/switching mid-session.
   const nonSystem = prompt.filter((msg) => msg.role !== "system")
   if (nonSystem.length === 1 && nonSystem[0]?.role === "user") {
-    sections.push(renderUserParts(nonSystem[0].content))
+    blocks.push(...renderUserBlocks(nonSystem[0].content))
   } else if (nonSystem.length > 0) {
-    const transcript: string[] = []
     for (const msg of nonSystem) {
       if (msg.role === "user") {
-        const text = renderUserParts(msg.content)
-        if (text) transcript.push(`User:\n${text}`)
+        const userBlocks = renderUserBlocks(msg.content)
+        if (userBlocks.length === 0) continue
+        const first = userBlocks[0]!
+        if (first.type === "text") {
+          blocks.push({ type: "text", text: `User:\n${first.text}` }, ...userBlocks.slice(1))
+        } else {
+          blocks.push({ type: "text", text: "User:" }, ...userBlocks)
+        }
       } else if (msg.role === "assistant") {
         const text = msg.content
           .map((part) => (part.type === "text" ? part.text : ""))
           .filter(Boolean)
           .join("\n")
-        if (text) transcript.push(`Assistant:\n${text}`)
+        if (text) blocks.push({ type: "text", text: `Assistant:\n${text}` })
       }
     }
-    if (transcript.length > 0) {
-      sections.push(transcript.join("\n\n"))
-    }
   }
 
-  return sections.join("\n\n")
+  return coalesceTextBlocks(blocks)
 }
 
-function renderUserParts(
-  content: Extract<LanguageModelV3Prompt[number], { role: "user" }>["content"],
-): string {
-  const parts: string[] = []
-  for (const part of content) {
-    if (part.type === "text") {
-      parts.push(part.text)
-    } else if (part.type === "file") {
-      parts.push(`[Attached file: ${part.mediaType}]`)
+function coalesceTextBlocks(blocks: readonly AcpContentBlock[]): AcpContentBlock[] {
+  const merged: AcpContentBlock[] = []
+  for (const block of blocks) {
+    if (block.type === "text") {
+      if (!block.text) continue
+      const prev = merged[merged.length - 1]
+      if (prev && prev.type === "text") {
+        merged[merged.length - 1] = { type: "text", text: `${prev.text}\n\n${block.text}` }
+      } else {
+        merged.push(block)
+      }
+    } else {
+      merged.push(block)
     }
   }
-  return parts.join("\n")
+  return merged
+}
+
+const TEXT_MEDIA_TYPES = new Set([
+  "application/json",
+  "application/xml",
+  "application/javascript",
+  "application/typescript",
+  "application/x-yaml",
+  "application/yaml",
+])
+
+function isTextMediaType(mediaType: string): boolean {
+  const base = mediaType.split(";")[0]?.trim().toLowerCase() ?? ""
+  return base.startsWith("text/") || TEXT_MEDIA_TYPES.has(base)
+}
+
+function extractBase64Data(data: URL | Uint8Array | string): string | undefined {
+  if (data instanceof Uint8Array) {
+    return Buffer.from(data).toString("base64")
+  }
+  if (typeof data === "string") {
+    const trimmed = data.trim()
+    if (!trimmed) return undefined
+    if (trimmed.startsWith("data:")) {
+      const idx = trimmed.indexOf(";base64,")
+      return idx !== -1 ? trimmed.slice(idx + ";base64,".length).replace(/\s+/g, "") : undefined
+    }
+    return trimmed.replace(/\s+/g, "")
+  }
+  if (data instanceof URL) {
+    if (data.protocol === "data:") {
+      const idx = data.href.indexOf(";base64,")
+      return idx !== -1 ? data.href.slice(idx + ";base64,".length).replace(/\s+/g, "") : undefined
+    }
+    if (data.protocol === "file:") {
+      try {
+        return readFileSync(data).toString("base64")
+      } catch {
+        return undefined
+      }
+    }
+  }
+  return undefined
+}
+
+function renderUserBlocks(
+  content: Extract<LanguageModelV3Prompt[number], { role: "user" }>["content"],
+): AcpContentBlock[] {
+  const blocks: AcpContentBlock[] = []
+  let textBuffer: string[] = []
+
+  const flushText = () => {
+    if (textBuffer.length === 0) return
+    blocks.push({ type: "text", text: textBuffer.join("\n") })
+    textBuffer = []
+  }
+
+  for (const part of content) {
+    if (part.type === "text") {
+      if (part.text) textBuffer.push(part.text)
+      continue
+    }
+    if (part.type === "file") {
+      const mediaType = part.mediaType || "application/octet-stream"
+      const base64 = extractBase64Data(part.data)
+      if (!base64) {
+        const label = part.filename ? `${part.filename} (${mediaType})` : mediaType
+        textBuffer.push(`[Attached file: ${label}]`)
+        continue
+      }
+
+      flushText()
+      if (mediaType.startsWith("image/")) {
+        blocks.push({ type: "image", data: base64, mimeType: mediaType })
+      } else if (mediaType.startsWith("audio/")) {
+        blocks.push({ type: "audio", data: base64, mimeType: mediaType })
+      } else {
+        const uri = part.filename ? `file:///${encodeURI(part.filename)}` : "attachment://file"
+        if (isTextMediaType(mediaType)) {
+          blocks.push({
+            type: "resource",
+            resource: { uri, mimeType: mediaType, text: Buffer.from(base64, "base64").toString("utf8") },
+          })
+        } else {
+          blocks.push({
+            type: "resource",
+            resource: { uri, mimeType: mediaType, blob: base64 },
+          })
+        }
+      }
+    }
+  }
+
+  flushText()
+  return blocks
 }

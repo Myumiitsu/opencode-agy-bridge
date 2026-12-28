@@ -38,6 +38,84 @@ export function resolveOriginalToolName(
   return tools.find((tool) => toBridgeToolName(tool.name) === bridgeName)?.name
 }
 
+function formatSchemaType(schema: unknown, depth = 0): string {
+  if (!schema || typeof schema !== "object") return "any"
+  const s = schema as Record<string, unknown>
+
+  if (Array.isArray(s.enum) && s.enum.length > 0 && s.enum.length <= 5) {
+    return s.enum.map((v) => JSON.stringify(v)).join("|")
+  }
+
+  const rawType = Array.isArray(s.type) ? s.type.join("|") : typeof s.type === "string" ? s.type : undefined
+
+  if (rawType === "array") {
+    return `Array<${formatSchemaType(s.items, depth + 1)}>`
+  }
+
+  if (rawType === "object" && s.properties && typeof s.properties === "object" && depth < 2) {
+    const props = s.properties as Record<string, unknown>
+    const reqSet = new Set(Array.isArray(s.required) ? s.required.filter((r): r is string => typeof r === "string") : [])
+    const keys = Object.keys(props)
+    if (keys.length > 0) {
+      const shown = keys.slice(0, 6).map((k) => `${k}${reqSet.has(k) ? "" : "?"}: ${formatSchemaType(props[k], depth + 1)}`)
+      if (keys.length > 6) shown.push("...")
+      return `{ ${shown.join(", ")} }`
+    }
+  }
+
+  if (rawType) return rawType
+  if (Array.isArray(s.anyOf) && s.anyOf.length > 0) {
+    return s.anyOf.slice(0, 3).map((item) => formatSchemaType(item, depth + 1)).join("|")
+  }
+  return "any"
+}
+
+function summarizeDescription(description?: string): string {
+  if (!description) return ""
+  const collapsed = description.replace(/\s+/g, " ").trim()
+  if (!collapsed) return ""
+  const firstSentence = collapsed.match(/^[^.!?\n]+[.!?]/)?.[0] ?? collapsed
+  if (firstSentence.length <= 120) return firstSentence
+  return `${firstSentence.slice(0, 117).trimEnd()}...`
+}
+
+/**
+ * Renders a compact, exact-parameter-name catalog of OpenCode's bridged tools.
+ * Because `agy acp` exposes MCP servers lazily (hiding schemas in files that are
+ * unreachable when built-in `agy` tools are blocked), injecting this compact catalog
+ * prevents parameter-name guessing errors (e.g., `filePath` vs `path`) on the first call.
+ */
+export function formatToolCatalogForPrompt(tools: readonly LanguageModelV3FunctionTool[]): string {
+  if (tools.length === 0) return ""
+  const lines: string[] = []
+  for (const tool of tools) {
+    const bridgeName = toBridgeToolName(tool.name)
+    const schema = (tool.inputSchema ?? {}) as Record<string, unknown>
+    const props = schema.properties && typeof schema.properties === "object"
+      ? (schema.properties as Record<string, unknown>)
+      : {}
+    const reqSet = new Set(
+      Array.isArray(schema.required) ? schema.required.filter((r): r is string => typeof r === "string") : [],
+    )
+    const allKeys = Object.keys(props)
+    const orderedKeys = [
+      ...allKeys.filter((k) => reqSet.has(k)),
+      ...allKeys.filter((k) => !reqSet.has(k)),
+    ]
+    const params = orderedKeys
+      .map((key) => `${key}${reqSet.has(key) ? "" : "?"}: ${formatSchemaType(props[key], 0)}`)
+      .join(", ")
+    const summary = summarizeDescription(tool.description)
+    lines.push(summary ? `- \`${bridgeName}(${params})\` — ${summary}` : `- \`${bridgeName}(${params})\``)
+  }
+  return lines.join("\n")
+}
+
+export function computeToolCatalogSignature(tools: readonly LanguageModelV3FunctionTool[]): string {
+  if (tools.length === 0) return ""
+  return createHash("sha256").update(formatToolCatalogForPrompt(tools)).digest("hex").slice(0, 16)
+}
+
 interface PendingCall {
   readonly toolCallId: string
   readonly toolName: string
@@ -161,11 +239,13 @@ export class OpenCodeToolBridge {
       const bridgeName = typeof body?.name === "string" ? body.name : ""
       const originalName = resolveOriginalToolName(bridgeName, this.tools)
       if (!originalName) {
+        const available = this.tools.map((tool) => toBridgeToolName(tool.name))
+        const hint = available.length > 0 ? ` Available tools: ${available.join(", ")}` : ""
         res.writeHead(200, { "content-type": "application/json" })
         res.end(
           JSON.stringify({
             isError: true,
-            content: [{ type: "text", text: `Unknown OpenCode tool: ${bridgeName}` }],
+            content: [{ type: "text", text: `Unknown OpenCode tool: ${bridgeName}.${hint}` }],
           }),
         )
         return

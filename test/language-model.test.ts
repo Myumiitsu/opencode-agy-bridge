@@ -1,15 +1,17 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider"
-import { AgyLanguageModel } from "../src/language-model.ts"
+import type { LanguageModelV3FunctionTool, LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider"
+import { parseAcpUsage } from "../src/agy/acp-client.ts"
+import { AgyLanguageModel, toLanguageModelUsage } from "../src/language-model.ts"
 import {
   extractTrailingToolResults,
   formatPromptForAgy,
   type AgySessionManager,
   type SessionRunRequest,
 } from "../src/agy/sessions.ts"
+import { computeToolCatalogSignature, formatToolCatalogForPrompt } from "../src/agy/tool-bridge.ts"
 
-test("AgyLanguageModel streams reasoning, text, tool-call, and finish parts in v3 format", async () => {
+test("AgyLanguageModel streams reasoning, text, tool-call, usage, and finish parts in v3 format", async () => {
   const fakeSessions = {
     async run(request: SessionRunRequest) {
       assert.equal(request.modelId, "gemini-4-neon")
@@ -17,7 +19,18 @@ test("AgyLanguageModel streams reasoning, text, tool-call, and finish parts in v
       request.emit({ type: "reasoning-delta", text: "Thinking..." })
       request.emit({ type: "text-delta", text: "Hello " })
       request.emit({ type: "text-delta", text: "world" })
-      request.emit({ type: "finish", reason: "stop" })
+      request.emit({
+        type: "finish",
+        reason: "stop",
+        usage: {
+          inputTokens: 13697,
+          outputTokens: 154,
+          cachedReadTokens: 1000,
+          cachedWriteTokens: 200,
+          thoughtTokens: 151,
+          totalTokens: 13851,
+        },
+      })
     },
   } as unknown as AgySessionManager
 
@@ -42,6 +55,44 @@ test("AgyLanguageModel streams reasoning, text, tool-call, and finish parts in v
   assert.equal(parts[7]?.type, "text-delta")
   assert.equal(parts[8]?.type, "text-end")
   assert.equal(parts[9]?.type, "finish")
+  if (parts[9]?.type === "finish") {
+    assert.deepEqual(parts[9].usage, {
+      inputTokens: { total: 13697, noCache: 12497, cacheRead: 1000, cacheWrite: 200 },
+      outputTokens: { total: 154, text: 3, reasoning: 151 },
+    })
+  }
+})
+
+test("parseAcpUsage parses turnUsage and ignores empty initial usage_update", () => {
+  assert.equal(parseAcpUsage(undefined, 0, 1048576), undefined)
+  assert.deepEqual(
+    parseAcpUsage(
+      {
+        inputTokens: 500,
+        outputTokens: 80,
+        cachedReadTokens: 100,
+        cachedWriteTokens: 0,
+        thoughtTokens: 30,
+        totalTokens: 580,
+      },
+      580,
+      1048576,
+    ),
+    {
+      inputTokens: 500,
+      outputTokens: 80,
+      cachedReadTokens: 100,
+      cachedWriteTokens: 0,
+      thoughtTokens: 30,
+      totalTokens: 580,
+      contextUsed: 580,
+      contextSize: 1048576,
+    },
+  )
+  assert.deepEqual(toLanguageModelUsage({ contextUsed: 4200, contextSize: 1048576 }), {
+    inputTokens: { total: 4200, noCache: 4200, cacheRead: undefined, cacheWrite: undefined },
+    outputTokens: { total: undefined, text: undefined, reasoning: undefined },
+  })
 })
 
 test("extractTrailingToolResults extracts tool outputs from trailing tool messages", () => {
@@ -82,10 +133,113 @@ test("formatPromptForAgy includes system prompt on first turn and only latest us
   ]
 
   const first = formatPromptForAgy(prompt, false, true)
-  assert.match(first, /<opencode_system>\nBe concise\.\n<\/opencode_system>/)
-  assert.match(first, /Use ONLY the MCP tools/)
-  assert.match(first, /Second question/)
+  assert.equal(first.length, 1)
+  assert.equal(first[0]?.type, "text")
+  if (first[0]?.type === "text") {
+    assert.match(first[0].text, /<opencode_system>\nBe concise\.\n<\/opencode_system>/)
+    assert.match(first[0].text, /Use ONLY the MCP tools/)
+    assert.match(first[0].text, /Second question/)
+  }
 
   const followUp = formatPromptForAgy(prompt, true, true)
-  assert.equal(followUp, "Second question")
+  assert.deepEqual(followUp, [{ type: "text", text: "Second question" }])
+})
+
+test("formatPromptForAgy converts image, text, and binary file attachments into ACP content blocks", () => {
+  const bytes = new Uint8Array([1, 2, 3, 4])
+  const prompt: LanguageModelV3Prompt = [
+    {
+      role: "user",
+      content: [
+        { type: "text", text: "Inspect these attachments" },
+        { type: "file", mediaType: "image/png", data: bytes, filename: "shot.png" },
+        { type: "file", mediaType: "text/plain", data: Buffer.from("hello world").toString("base64"), filename: "notes.txt" },
+        { type: "file", mediaType: "application/pdf", data: "data:application/pdf;base64,JVBERi0=", filename: "doc.pdf" },
+      ],
+    },
+  ]
+
+  const blocks = formatPromptForAgy(prompt, true, false)
+  assert.deepEqual(blocks, [
+    { type: "text", text: "Inspect these attachments" },
+    { type: "image", data: Buffer.from(bytes).toString("base64"), mimeType: "image/png" },
+    {
+      type: "resource",
+      resource: { uri: "file:///notes.txt", mimeType: "text/plain", text: "hello world" },
+    },
+    {
+      type: "resource",
+      resource: { uri: "file:///doc.pdf", mimeType: "application/pdf", blob: "JVBERi0=" },
+    },
+  ])
+})
+
+test("formatToolCatalogForPrompt and formatPromptForAgy inline exact tool parameter signatures", () => {
+  const tools: LanguageModelV3FunctionTool[] = [
+    {
+      type: "function",
+      name: "read",
+      description: "Read the contents of a file or directory. Supports text files.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          limit: { type: "integer" },
+          path: { type: "string" },
+          offset: { type: "integer" },
+        },
+        required: ["path"],
+      },
+    },
+    {
+      type: "function",
+      name: "compress",
+      description: "Collapse a range in the conversation into a summary.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          topic: { type: "string" },
+          content: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                startId: { type: "string" },
+                endId: { type: "string" },
+              },
+              required: ["startId", "endId"],
+            },
+          },
+        },
+        required: ["topic", "content"],
+      },
+    },
+  ]
+
+  const catalog = formatToolCatalogForPrompt(tools)
+  assert.match(catalog, /`read\(path: string, limit\?: integer, offset\?: integer\)` — Read the contents of a file or directory\./)
+  assert.match(catalog, /`compress\(topic: string, content: Array<\{ startId: string, endId: string \}>\)`/)
+  assert.ok(computeToolCatalogSignature(tools).length > 0)
+
+  const prompt: LanguageModelV3Prompt = [
+    { role: "system", content: "System rules." },
+    { role: "user", content: [{ type: "text", text: "Check README" }] },
+  ]
+  const first = formatPromptForAgy(prompt, false, tools)
+  assert.equal(first.length, 1)
+  assert.equal(first[0]?.type, "text")
+  if (first[0]?.type === "text") {
+    assert.match(first[0].text, /<opencode_tools>/)
+    assert.match(first[0].text, /`read\(path: string/)
+  }
+
+  const unchanged = formatPromptForAgy(prompt, true, tools, false)
+  assert.deepEqual(unchanged, [{ type: "text", text: "Check README" }])
+
+  const updated = formatPromptForAgy(prompt, true, tools, true)
+  assert.equal(updated.length, 1)
+  assert.equal(updated[0]?.type, "text")
+  if (updated[0]?.type === "text") {
+    assert.match(updated[0].text, /<opencode_tools_updated>/)
+    assert.match(updated[0].text, /`read\(path: string/)
+  }
 })

@@ -10,12 +10,36 @@ export interface AcpMcpServerConfig {
   readonly env: ReadonlyArray<{ readonly name: string; readonly value: string }>
 }
 
+export type AcpContentBlock =
+  | { readonly type: "text"; readonly text: string }
+  | { readonly type: "image"; readonly data: string; readonly mimeType: string }
+  | { readonly type: "audio"; readonly data: string; readonly mimeType: string }
+  | {
+      readonly type: "resource"
+      readonly resource:
+        | { readonly uri: string; readonly mimeType?: string; readonly text: string }
+        | { readonly uri: string; readonly mimeType?: string; readonly blob: string }
+    }
+
+export interface AcpUsage {
+  readonly inputTokens?: number
+  readonly outputTokens?: number
+  readonly cachedReadTokens?: number
+  readonly cachedWriteTokens?: number
+  readonly thoughtTokens?: number
+  readonly totalTokens?: number
+  readonly contextUsed?: number
+  readonly contextSize?: number
+}
+
 export type AcpUpdateEvent =
   | { readonly type: "text-delta"; readonly text: string }
   | { readonly type: "reasoning-delta"; readonly text: string }
+  | { readonly type: "usage"; readonly usage: AcpUsage }
 
 export interface AcpPromptResult {
   readonly stopReason: string
+  readonly usage?: AcpUsage
 }
 
 interface PendingRpc {
@@ -155,11 +179,18 @@ export class AgyAcpClient {
     }
   }
 
-  async prompt(text: string, signal?: AbortSignal): Promise<AcpPromptResult> {
+  async prompt(prompt: string | readonly AcpContentBlock[], signal?: AbortSignal): Promise<AcpPromptResult> {
     if (!this.sessionId) throw new Error("ACP session not started")
     if (signal?.aborted) {
       throw new Error("Aborted")
     }
+
+    const blocks: readonly AcpContentBlock[] =
+      typeof prompt === "string"
+        ? [{ type: "text", text: prompt }]
+        : prompt.length > 0
+          ? prompt
+          : [{ type: "text", text: "" }]
 
     const onAbort = () => {
       this.cancel()
@@ -168,9 +199,12 @@ export class AgyAcpClient {
     try {
       const result = (await this.rpc("session/prompt", {
         sessionId: this.sessionId,
-        prompt: [{ type: "text", text }],
-      })) as { stopReason?: string }
-      return { stopReason: result?.stopReason ?? "end_turn" }
+        prompt: blocks,
+      })) as { stopReason?: string; usage?: Record<string, unknown> }
+      return {
+        stopReason: result?.stopReason ?? "end_turn",
+        usage: parseAcpUsage(result?.usage),
+      }
     } finally {
       signal?.removeEventListener("abort", onAbort)
     }
@@ -302,7 +336,19 @@ export class AgyAcpClient {
     const update = (params.update ?? {}) as {
       sessionUpdate?: string
       content?: { type?: string; text?: string }
+      used?: unknown
+      size?: unknown
+      _meta?: { antigravity?: { turnUsage?: Record<string, unknown> } }
     }
+
+    if (update.sessionUpdate === "usage_update") {
+      const usage = parseAcpUsage(update._meta?.antigravity?.turnUsage, update.used, update.size)
+      if (usage) {
+        this.onUpdate?.({ type: "usage", usage })
+      }
+      return
+    }
+
     const text = update.content?.text
     if (typeof text !== "string" || text.length === 0) return
 
@@ -315,5 +361,48 @@ export class AgyAcpClient {
     ) {
       this.onUpdate?.({ type: "reasoning-delta", text })
     }
+  }
+}
+
+function asNonNegativeInt(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return undefined
+  return Math.trunc(value)
+}
+
+export function parseAcpUsage(
+  raw: Record<string, unknown> | undefined,
+  contextUsedRaw?: unknown,
+  contextSizeRaw?: unknown,
+): AcpUsage | undefined {
+  const inputTokens = asNonNegativeInt(raw?.inputTokens)
+  const outputTokens = asNonNegativeInt(raw?.outputTokens)
+  const cachedReadTokens = asNonNegativeInt(raw?.cachedReadTokens)
+  const cachedWriteTokens = asNonNegativeInt(raw?.cachedWriteTokens)
+  const thoughtTokens = asNonNegativeInt(raw?.thoughtTokens)
+  const totalTokens = asNonNegativeInt(raw?.totalTokens)
+  const contextUsed = asNonNegativeInt(contextUsedRaw)
+  const contextSize = asNonNegativeInt(contextSizeRaw)
+
+  const hasTurnCounts =
+    inputTokens !== undefined ||
+    outputTokens !== undefined ||
+    cachedReadTokens !== undefined ||
+    cachedWriteTokens !== undefined ||
+    thoughtTokens !== undefined ||
+    totalTokens !== undefined
+
+  if (!hasTurnCounts && (contextUsed === undefined || contextUsed === 0)) {
+    return undefined
+  }
+
+  return {
+    inputTokens,
+    outputTokens,
+    cachedReadTokens,
+    cachedWriteTokens,
+    thoughtTokens,
+    totalTokens,
+    contextUsed,
+    contextSize,
   }
 }

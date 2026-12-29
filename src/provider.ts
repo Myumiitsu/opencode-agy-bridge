@@ -28,13 +28,9 @@ function toOpenCodeModel(model: CatalogModel): Model.Info {
     name: model.name,
     family: familyPrefix ? Model.Family.make(model.id) : undefined,
     limit: { context: model.contextWindow ?? 1_048_576, output: 65_536 },
-    // Audio verified through agy ACP on gemini-4-neon and gemini-helium only; Claude audio
-    // did not return in the probe, so it stays text/image/pdf until verified.
-    capabilities: {
-      tools: true,
-      input: familyPrefix === "gemini" ? ["text", "image", "pdf", "audio"] : ["text", "image", "pdf"],
-      output: ["text"],
-    },
+    // No "audio": OpenCode 2.6.6 strips audio attachments for `aisdk:` providers before the
+    // plugin sees them, even when the model advertises it.
+    capabilities: { tools: true, input: ["text", "image", "pdf"], output: ["text"] },
     variants: model.efforts.map((effort) => ({
       id: Model.VariantID.make(effort),
       settings: { effort },

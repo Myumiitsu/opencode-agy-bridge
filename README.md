@@ -14,15 +14,22 @@ No forked OpenCode core, no separate background daemon, and no custom tool wrapp
 6. **Context stays in step with OpenCode**: `agy` keeps its own copy of the conversation. When OpenCode compresses or prunes at least 40,000 characters (roughly 10K tokens) and that is a fifth or more of the history, the bridge replaces the `agy` worker and seeds it with the shorter history, even mid-task. Older tool results are trimmed to 8,000 characters in that replay, and total initial replay size is capped to 60,000 bytes (omitting the oldest messages first) so `agy`'s 64 KiB per-request limit never truncates the latest user message.
 7. **Large tool results**: `agy` hides MCP results over about 10,000 characters and returns only a private file path. The bridge instead sends the beginning and end of any result over 9,500 bytes, plus the path of a full temporary copy that OpenCode's `read` and `grep` can open. Copies are deleted when the worker closes.
 
+8. **Stopping and recovery**: stopping a response cancels the `agy` turn and keeps the process and its cache for your next message, including when you stop while a tool is running. If `agy` crashes, the next message starts a new process and replays the conversation.
+
 > **Terms of Service note:** This plugin only invokes your own locally installed and authenticated `agy` CLI via its official `agy models` and `agy acp` commands. It never extracts, scrapes, or stores OAuth tokens or calls private endpoints directly.
 
 ## Prerequisites
 
 - **OpenCode `>= 2.6.6`** (stock installation)
-- **Node.js `>= 22.18.0`** (for running unit tests; the stdio MCP bridge shim runs on OpenCode's own bundled Bun runtime)
-- **Antigravity CLI (`agy`)** installed and signed in (`agy login`)
+- **Antigravity CLI (`agy`)**, installed and signed in. Check with `agy login --status`; sign in with `agy login` (add `--no-browser` on a remote machine). Tested with `agy` 1.6.4.
+- **Node.js `>= 22.18.0`**, only for running the tests. The plugin itself runs on OpenCode's bundled runtime.
+- Tested on macOS only. Linux and Windows are untested.
+
+The commands below use `opencode`. If that is not on your `PATH`, use the `opencode-cli` binary that ships with OpenCode Desktop (while it is running, `ps ax | grep opencode-cli` shows the path).
 
 ## Installation
+
+Pick one method.
 
 ### Option A: Clone and reference by local path (recommended)
 
@@ -30,7 +37,7 @@ No forked OpenCode core, no separate background daemon, and no custom tool wrapp
 git clone https://github.com/Myumiitsu/opencode-agy-bridge.git
 ```
 
-Add the cloned directory to `~/.config/opencode/opencode.jsonc`:
+Add the cloned directory to `~/.config/opencode/opencode.jsonc` (keep any entries already in `plugins`):
 
 ```jsonc
 {
@@ -40,23 +47,32 @@ Add the cloned directory to `~/.config/opencode/opencode.jsonc`:
 }
 ```
 
-Or place a symlink/copy in `~/.config/opencode/plugins/opencode-agy-bridge`.
+A symlink or copy at `~/.config/opencode/plugins/opencode-agy-bridge` works too, with no config entry. Update with `git pull`.
 
-### Option B: Install directly from GitHub
+### Option B: Install from GitHub
 
-You can also reference the repository directly in `~/.config/opencode/opencode.jsonc` (or install it with `npm`/`bun` from the Git URL):
-
-```jsonc
-{
-  "plugins": [
-    "github:Myumiitsu/opencode-agy-bridge"
-  ]
-}
+```bash
+opencode plugin add github:Myumiitsu/opencode-agy-bridge
 ```
 
-### Optional plugin configuration
+This adds the entry to your global configuration and downloads the plugin on first use, which can take some seconds before **AGY Bridge** appears. It needs OpenCode's background service (the default for Desktop and the TUI): one-shot `--standalone` commands exit before the plugin loads and report `Integration not found`. Use Option A for scripts and CI. Update with `opencode plugin update`; remove with `opencode plugin remove github:Myumiitsu/opencode-agy-bridge`.
 
-If `agy` is not on your `PATH` or uses a custom `HOME` directory, configure it via plugin options (or environment variables `OPENCODE_AGY_PATH` / `AGY_PATH`):
+## Connect and use
+
+1. Check that `agy login --status` reports you are signed in.
+2. In OpenCode, open `/connect` (**Add Provider**) and select **AGY Bridge**, or run `opencode auth login agy-bridge`.
+3. Open `/models` and pick an **AGY Bridge** model and effort variant. The list is read from `agy models`, so it depends on your account, and can take a few seconds to appear the first time.
+
+From the command line:
+
+```bash
+opencode models | grep agy-bridge
+opencode run -m agy-bridge/<model-id> "Reply with exactly: hello"
+```
+
+To stop using it, run `opencode auth logout` and remove the plugin entry.
+
+### Optional plugin configuration
 
 ```jsonc
 {
@@ -64,22 +80,24 @@ If `agy` is not on your `PATH` or uses a custom `HOME` directory, configure it v
     {
       "package": "/path/to/opencode-agy-bridge",
       "options": {
-        "agyPath": "/path/to/agy",
-        "agyHome": "/path/to/custom-agy-home",
-        "sandbox": true,
-        "disableTelemetry": true
+        "agyPath": "/path/to/agy"
       }
     }
   ]
 }
 ```
 
-## Usage
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `agyPath` | search | Path to `agy`. If it is missing or not executable, the search below is used instead. |
+| `agyHome` | your `HOME` | `HOME` (and `TMPDIR`) for `agy`, for a separate sign-in. |
+| `sandbox` | `true` | Run `agy acp` with `--sandbox`. |
+| `disableTelemetry` | `true` | Run `agy acp` with `--disable-telemetry`. |
+| `extraArgs` | none | Extra `agy acp` flags. |
+| `idleTimeoutMs` | `600000` | Stop an idle session's `agy` process after this long. |
+| `startTimeoutMs` | `60000` | Fail a request if `agy acp` takes longer than this to start. |
 
-1. Run `agy login` in your terminal (if not already signed in).
-2. Restart OpenCode (or let it reload plugins).
-3. In OpenCode, open `/connect` (or **Add Provider**) and select **AGY Bridge**.
-4. Open `/models`, pick any **AGY Bridge** model, and select your preferred effort variant (`low` / `medium` / `high` / `xhigh`).
+Without `agyPath`, the plugin uses `OPENCODE_AGY_PATH` or `AGY_PATH`, then `PATH`, then `~/.local/bin`, `~/.antigravity/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. `OPENCODE_AGY_HOME` works like `agyHome`.
 
 ## Verification
 
@@ -104,7 +122,23 @@ OPENCODE_AGY_TEST_RUNTIME="/path/to/opencode-cli" node --test test/tool-bridge.t
 
 ## Troubleshooting
 
-- **`No directory or command named ".../bin/opencode-mcp-bridge.mjs"`:** the plugin predates the stock-runtime fix, so OpenCode's compiled binary treated the shim as a CLI argument. Update the plugin and restart OpenCode.
+To see why the plugin has no models, run a command with a private server and logs, and look for `[opencode-agy-bridge]`:
+
+```bash
+opencode run --standalone --print-logs -m agy-bridge/<model-id> "hi" 2>&1 | grep -i agy
+```
+
+| Symptom | Cause and fix |
+| --- | --- |
+| `Antigravity CLI (agy) is not signed in` or `Authentication required` | Run `agy login`, then send the message again. |
+| `agy was not found` | Install `agy`, or set `agyPath`. Desktop apps may not inherit your shell's `PATH`. |
+| `Model unavailable: agy-bridge/...`, or no AGY Bridge models | Connect AGY Bridge (step 2 above), check `agy models` works in a terminal, then connect it again or restart OpenCode. |
+| `Integration not found: agy-bridge` | The plugin did not load. Check the `plugins` entry. For a GitHub install, see Option B. |
+| `agy acp did not start within 60 seconds` | `agy` is stuck. Run `agy models` in a terminal to check it. |
+| `agy acp exited unexpectedly` | The message ends with `agy`'s last error output. Send the message again; a new process is started with the conversation replayed. |
+| `No directory or command named ".../bin/opencode-mcp-bridge.mjs"` | An old plugin version under stock OpenCode. Update and restart OpenCode. |
+
+Errors are not retried automatically, so that a permission or quota error does not replay a whole tool-using turn.
 
 ## Known limitations
 
@@ -116,7 +150,7 @@ OPENCODE_AGY_TEST_RUNTIME="/path/to/opencode-cli" node --test test/tool-bridge.t
 
 ## Credits
 
-Created by **Myumiitsu** with AI-assisted development (Gemini 4 Neon via Antigravity / OpenCode; stock-runtime MCP bridge fix and context-growth fixes by Claude Opus 5.6, Anthropic; typecheck fix by Claude Haiku 5.5, Anthropic; live verification, audio and tool-returned media support and orchestrator listing by Claude Sonnet 5.6, Anthropic).
+Created by **Myumiitsu** with AI-assisted development (Gemini 4 Neon via Antigravity / OpenCode; stock-runtime MCP bridge fix and context-growth fixes by Claude Opus 5.6, Anthropic; typecheck fix by Claude Haiku 5.5, Anthropic; live verification, audio and tool-returned media support, orchestrator listing, failure-path fixes and tests, and setup and troubleshooting docs by Claude Sonnet 5.6, Anthropic).
 
 ## License
 

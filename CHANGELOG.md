@@ -1,0 +1,22 @@
+# Changelog
+
+## 0.2.0 (unreleased)
+
+### Fixed
+- A first run with no cached model list now waits for `agy models`, so one-shot commands find the models.
+- A prompt sent right after stopping a response reuses the `agy` session instead of replaying the history.
+- Stopping while a tool is running now cancels the paused `agy` turn.
+- An `agy` process killed by a signal no longer stalls the next message.
+- A failed or hung `agy` start no longer leaks the process, and times out after 60 seconds.
+- A signed-out `agy` now says to run `agy login`, and a missing one is explained in the log.
+
+### Added
+- `startTimeoutMs` option.
+- Images and PDFs returned by tools keep the `agy` session.
+- Audio attachments on Gemini models.
+- Orchestrator models are listed.
+- Setup, configuration and troubleshooting documentation.
+
+## 0.1.0
+
+- First version: AGY Bridge provider, model discovery, tool bridge, attachments and usage meter.

@@ -21,6 +21,8 @@ export default Plugin.define({
       if (refreshing) return refreshing
       refreshing = (async () => {
         const status = await probeAgyStatus(options)
+        // Without a cached catalog there are no models to select, so say why.
+        if ("message" in status) console.warn(`[${PLUGIN_ID}] ${status.message}`)
         await provider.applyStatus(status)
         await integration.reportStatus(status)
       })().finally(() => {
@@ -29,10 +31,12 @@ export default Plugin.define({
       return refreshing
     }
 
-    // If AGY Bridge is already connected, refresh in the background so models and auth status stay current.
+    // If AGY Bridge is already connected, refresh so models and auth status stay current. Without a
+    // cached catalog, wait for it: a one-shot `opencode run` would otherwise find no models.
     const activeConnection = await ctx.integration.connection.active(PROVIDER_ID)
     if (activeConnection) {
-      void refresh()
+      const refreshed = refresh().catch(() => {})
+      if (!provider.hasCachedModels()) await refreshed
     }
 
     const controller = new AbortController()
@@ -61,6 +65,10 @@ export default Plugin.define({
           }
           if (event.type === "session.deleted") {
             void sessions.retire(event.data.sessionID)
+            continue
+          }
+          if (event.type === "session.execution.interrupted") {
+            void sessions.interrupted(event.data.sessionID)
             continue
           }
           sessions.idle(event.data.sessionID)

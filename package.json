@@ -1,6 +1,6 @@
 {
   "name": "opencode-agy-bridge",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Standalone OpenCode provider plugin that bridges the local Antigravity CLI (agy) into OpenCode via /connect and ACP.",
   "type": "module",
   "license": "MIT",
@@ -20,6 +20,7 @@
     "src",
     "bin",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "scripts": {

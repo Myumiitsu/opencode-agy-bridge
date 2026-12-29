@@ -42,6 +42,14 @@ export interface AcpPromptResult {
   readonly usage?: AcpUsage
 }
 
+const START_TIMEOUT_MS = 60_000
+const SIGN_IN_HINT = "Antigravity CLI (`agy`) is not signed in. Run `agy login` in your terminal, then try again."
+
+/** `exitCode` stays null for a process killed by a signal. */
+function hasExited(child: ChildProcessWithoutNullStreams): boolean {
+  return child.exitCode !== null || child.signalCode !== null
+}
+
 interface PendingRpc {
   readonly method: string
   readonly resolve: (value: unknown) => void
@@ -80,7 +88,7 @@ export class AgyAcpClient {
   }
 
   get isAlive(): boolean {
-    return !this.closed && this.child !== undefined && this.child.exitCode === null
+    return !this.closed && this.child !== undefined && !hasExited(this.child)
   }
 
   setUpdateHandler(handler: ((event: AcpUpdateEvent) => void) | undefined): void {
@@ -101,6 +109,9 @@ export class AgyAcpClient {
       stdio: ["pipe", "pipe", "pipe"],
     })
     this.child = child
+
+    // A write to a process that just died raises EPIPE, which would otherwise crash the host.
+    child.stdin.on("error", () => {})
 
     const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity })
     rl.on("line", (line) => this.handleLine(line))
@@ -130,6 +141,19 @@ export class AgyAcpClient {
       this.pending.clear()
     })
 
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeout = new Promise<never>((_, reject) => {
+      const limit = this.options.startTimeoutMs ?? START_TIMEOUT_MS
+      timer = setTimeout(() => reject(new Error(`agy acp did not start within ${limit / 1000} seconds`)), limit)
+    })
+    try {
+      await Promise.race([this.handshake(mcpServers), timeout])
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  private async handshake(mcpServers: readonly AcpMcpServerConfig[]): Promise<void> {
     const init = (await this.rpc("initialize", {
       protocolVersion: 1,
       clientCapabilities: {},
@@ -223,7 +247,7 @@ export class AgyAcpClient {
     }
 
     await new Promise<void>((resolve) => {
-      if (child.exitCode !== null) {
+      if (hasExited(child)) {
         resolve()
         return
       }
@@ -297,7 +321,9 @@ export class AgyAcpClient {
 
     if (message.error && typeof message.error === "object") {
       const err = message.error as { code?: number; message?: string }
-      entry.reject(new Error(`ACP ${entry.method} failed (${err.code ?? "unknown"}): ${err.message ?? "error"}`))
+      const detail = `ACP ${entry.method} failed (${err.code ?? "unknown"}): ${err.message ?? "error"}`
+      const signedOut = /authentication required/i.test(err.message ?? "")
+      entry.reject(new Error(signedOut ? `${SIGN_IN_HINT} (${detail})` : detail))
       return
     }
     entry.resolve(message.result)

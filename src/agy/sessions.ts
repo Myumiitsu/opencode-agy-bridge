@@ -63,6 +63,8 @@ interface WorkerEntry {
 
 const DEFAULT_IDLE_MS = 10 * 60_000
 const INTERRUPT_TIMEOUT_MS = 10_000
+const MEDIA_INTERRUPT_REASON =
+  "Interrupted to deliver media. Finished results are in the next message; repeat any other call."
 /** First text of the user message OpenCode adds after tool results that returned images or PDFs. */
 const TOOL_MEDIA_MARKER = "Attached media from tool result:"
 const TOOL_BATCH_WINDOW_MS = 15
@@ -138,9 +140,15 @@ export class AgySessionManager {
     // stays in `agy`'s context until the worker is replaced and seeded with the shorter history.
     const historyChars = estimateHistoryChars(request.prompt)
     const staleChars = nextStaleHistoryChars(worker.staleHistoryChars, worker.lastHistoryChars, historyChars)
+    // A turn that was just aborted may still be cancelling. Wait for it so this prompt can reuse the worker.
+    const unfinished =
+      worker.inFlightTurn !== undefined &&
+      !canResume &&
+      (worker.activeStep !== undefined || !(await this.interrupt(worker, "Aborted by user.")))
+
     const needsRebuild =
       shouldRebuildForStaleHistory(staleChars, historyChars) ||
-      (worker.inFlightTurn !== undefined && !canResume) ||
+      unfinished ||
       // Tool results with no paused call to receive them would otherwise be lost.
       (worker.initializedWithPrompt && !canResume && toolResults.length > 0)
 
@@ -161,7 +169,7 @@ export class AgySessionManager {
     if (canResume && !needsRebuild && media) {
       // `agy` hides large MCP results, so media cannot answer the paused call. Stop that turn and
       // send the results and media as the next prompt of the same session, which keeps its cache.
-      if (await this.interrupt(worker)) {
+      if (await this.interrupt(worker, MEDIA_INTERRUPT_REASON)) {
         mediaPrompt = formatToolMediaPrompt(toolResults, media, (text) => worker!.bridge.fit(text))
       } else {
         await this.retire(request.sessionID)
@@ -235,11 +243,11 @@ export class AgySessionManager {
   }
 
   /** Cancels the in-flight turn but keeps the worker. Returns false if the worker is unusable. */
-  private async interrupt(worker: WorkerEntry): Promise<boolean> {
+  private async interrupt(worker: WorkerEntry, reason: string): Promise<boolean> {
     const turn = worker.inFlightTurn
     // Cancel first so releasing paused tool calls cannot start another model request.
     worker.client.cancel()
-    worker.bridge.cancelAll("Interrupted to deliver media. Finished results are in the next message; repeat any other call.")
+    worker.bridge.cancelAll(reason)
     this.clearToolBatchTimer(worker)
 
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -259,6 +267,21 @@ export class AgySessionManager {
     // The settled turn scheduled an idle timeout.
     this.clearIdleTimer(worker)
     return settled && worker.client.isAlive
+  }
+
+  /**
+   * The user stopped the session. A turn paused on a tool call has no abort signal attached,
+   * so cancel it here; otherwise its `agy` process would stay alive until the next prompt.
+   */
+  async interrupted(sessionID: string): Promise<void> {
+    const worker = this.workers.get(sessionID)
+    if (!worker || worker.activeStep) return
+    if (worker.inFlightTurn && !(await this.interrupt(worker, "Aborted by user."))) {
+      // A newer request may have replaced the worker while this one was cancelling.
+      if (this.workers.get(sessionID) === worker) await this.retire(sessionID)
+      return
+    }
+    this.scheduleIdle(sessionID, worker)
   }
 
   idle(sessionID: string): void {
@@ -348,7 +371,7 @@ export class AgySessionManager {
     try {
       await client.start([bridge.mcpServerConfig()])
     } catch (error) {
-      await bridge.close()
+      await Promise.allSettled([client.stop(), bridge.close()])
       throw error
     }
 
@@ -428,6 +451,12 @@ export class AgySessionManager {
         reject(new Error("Aborted"))
       }
       signal?.addEventListener("abort", onAbort, { once: true })
+
+      // An already-aborted signal never fires the listener above.
+      if (signal?.aborted) {
+        onAbort()
+        return
+      }
 
       try {
         trigger()

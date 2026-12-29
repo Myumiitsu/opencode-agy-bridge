@@ -25,6 +25,8 @@ export interface AgyPluginOptions {
   readonly extraArgs?: readonly string[]
   /** Idle timeout in ms before retiring an inactive `agy acp` session worker (default: 10 min). */
   readonly idleTimeoutMs?: number
+  /** Time allowed for `agy acp` to start a session before the request fails (default: 60 s). */
+  readonly startTimeoutMs?: number
 }
 
 export function readPluginOptions(raw: Record<string, unknown> | undefined): AgyPluginOptions {
@@ -38,5 +40,6 @@ export function readPluginOptions(raw: Record<string, unknown> | undefined): Agy
       ? raw.extraArgs.filter((item): item is string => typeof item === "string" && item.length > 0)
       : undefined,
     idleTimeoutMs: typeof raw.idleTimeoutMs === "number" && raw.idleTimeoutMs > 0 ? raw.idleTimeoutMs : undefined,
+    startTimeoutMs: typeof raw.startTimeoutMs === "number" && raw.startTimeoutMs > 0 ? raw.startTimeoutMs : undefined,
   }
 }

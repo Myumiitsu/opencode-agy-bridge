@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // Stand-in for `agy acp`: each prompt either calls the `read` tool and waits, or answers.
+// "please hang" waits for a cancel and "please crash" exits. FAKE_AGY_START fails the startup.
 import { appendFileSync } from "node:fs"
 import readline from "node:readline"
 
@@ -13,6 +14,11 @@ readline.createInterface({ input: process.stdin }).on("line", async (line) => {
   if (method === "initialize") return send({ id, result: { protocolVersion: 1 } })
   if (method === "session/new") {
     bridge = Object.fromEntries((params.mcpServers[0]?.env ?? []).map(({ name, value }) => [name, value]))
+    log({ method: "session/new" })
+    if (process.env.FAKE_AGY_START === "signed-out") {
+      return send({ id, error: { code: -32000, message: "Authentication required" } })
+    }
+    if (process.env.FAKE_AGY_START === "hang") return
     return send({ id, result: { sessionId: "fake" } })
   }
   if (method === "session/cancel") {
@@ -33,6 +39,12 @@ readline.createInterface({ input: process.stdin }).on("line", async (line) => {
       body: JSON.stringify({ name: "read", arguments: {} }),
     }).then((response) => response.json())
   }
+  if (text.includes("please crash")) {
+    process.stderr.write("fake crash detail\n")
+    process.exit(3)
+  }
+  if (text.includes("please die")) process.kill(process.pid, "SIGKILL")
+  if (text.includes("please hang")) return
   if (turn !== id) return
   send({
     method: "session/update",

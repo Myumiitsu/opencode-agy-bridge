@@ -65,7 +65,8 @@ export async function registerProvider(
       info: {
         id: providerId,
         name: PROVIDER_NAME,
-        activation: "auto",
+        // Listed without a /connect step: the user installed the plugin, and `agy` holds the sign-in.
+        activation: "enabled",
         package: `aisdk:${PROVIDER_PACKAGE}`,
       },
       models: current.catalog.models.map(toOpenCodeModel),

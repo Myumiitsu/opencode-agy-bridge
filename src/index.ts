@@ -31,13 +31,10 @@ export default Plugin.define({
       return refreshing
     }
 
-    // If AGY Bridge is already connected, refresh so models and auth status stay current. Without a
-    // cached catalog, wait for it: a one-shot `opencode run` would otherwise find no models.
-    const activeConnection = await ctx.integration.connection.active(PROVIDER_ID)
-    if (activeConnection) {
-      const refreshed = refresh().catch(() => {})
-      if (!provider.hasCachedModels()) await refreshed
-    }
+    // Read the models at startup so no /connect step is needed. Without a cached catalog, wait for
+    // it: a one-shot `opencode run` would otherwise find no models.
+    const refreshed = refresh().catch(() => {})
+    if (!provider.hasCachedModels()) await refreshed
 
     const controller = new AbortController()
 

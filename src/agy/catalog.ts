@@ -191,7 +191,7 @@ export async function probeAgyStatus(options: AgyPluginOptions = {}): Promise<Ag
       if (AUTH_ERROR_RE.test(combined)) {
         return {
           type: "unauthenticated",
-          message: "Antigravity CLI (`agy`) is not signed in. Run `agy login` in your terminal, then click Try Again.",
+          message: "Antigravity CLI (`agy`) is not signed in. Run `agy login` in your terminal, then restart OpenCode.",
         }
       }
       return {
@@ -212,7 +212,7 @@ export async function probeAgyStatus(options: AgyPluginOptions = {}): Promise<Ag
     if (AUTH_ERROR_RE.test(detail)) {
       return {
         type: "unauthenticated",
-        message: "Antigravity CLI (`agy`) requires sign-in. Run `agy login` in your terminal, then click Try Again.",
+        message: "Antigravity CLI (`agy`) requires sign-in. Run `agy login` in your terminal, then restart OpenCode.",
       }
     }
     return {

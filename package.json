@@ -42,6 +42,14 @@
   "engines": {
     "node": ">=22.18.0"
   },
+  "peerDependenciesMeta": {
+    "@ai-sdk/provider": {
+      "optional": true
+    },
+    "@opencode/plugin": {
+      "optional": true
+    }
+  },
   "devDependencies": {
     "@ai-sdk/provider": "^3.0.0",
     "@opencode/plugin": "^2.6.7",

@@ -128,6 +128,8 @@ npm install
 npm run typecheck
 ```
 
+GitHub Actions runs both on every push to `main` and on pull requests.
+
 To also check the MCP bridge shim under the runtime stock OpenCode uses, point the test at your `opencode-cli` binary (on macOS, `ps ax | grep opencode-cli` shows its path while OpenCode is running):
 
 ```bash
@@ -164,7 +166,7 @@ Errors are not retried automatically, so that a permission or quota error does n
 
 ## Credits
 
-Created by **Myumiitsu** with AI-assisted development (Gemini 4 Neon via Antigravity / OpenCode; stock-runtime MCP bridge fix and context-growth fixes by Claude Opus 5.6, Anthropic; typecheck fix by Claude Haiku 5.5, Anthropic; live verification, audio and tool-returned media support, orchestrator listing, failure-path fixes and tests, and setup and troubleshooting docs, and the installer by Claude Sonnet 5.6, Anthropic).
+Created by **Myumiitsu** with AI-assisted development (Gemini 4 Neon via Antigravity / OpenCode; stock-runtime MCP bridge fix and context-growth fixes by Claude Opus 5.6, Anthropic; typecheck fix by Claude Haiku 5.5, Anthropic; live verification, audio and tool-returned media support, orchestrator listing, CI, failure-path fixes and tests, and setup and troubleshooting docs, and the installer by Claude Sonnet 5.6, Anthropic).
 
 ## License
 

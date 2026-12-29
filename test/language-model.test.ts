@@ -14,7 +14,7 @@ import {
   type AgySessionManager,
   type SessionRunRequest,
 } from "../src/agy/sessions.ts"
-import { computeToolCatalogSignature, formatToolCatalogForPrompt } from "../src/agy/tool-bridge.ts"
+import { computeToolCatalogSignature, formatToolCatalogChanges, formatToolCatalogForPrompt } from "../src/agy/tool-bridge.ts"
 
 test("AgyLanguageModel streams reasoning, text, tool-call, usage, and finish parts in v3 format", async () => {
   const fakeSessions = {
@@ -191,25 +191,35 @@ test("extractTrailingToolResults extracts tool outputs from trailing tool messag
   ])
 })
 
-test("formatPromptForAgy includes system prompt on first turn and only latest user message after", () => {
+test("OpenCode's system prompt is not sent, and follow-ups carry only what agy lacks", () => {
+  const say = (text: string): LanguageModelV3Prompt[number] => ({ role: "user", content: [{ type: "text", text }] })
   const prompt: LanguageModelV3Prompt = [
-    { role: "system", content: "Be concise." },
-    { role: "user", content: [{ type: "text", text: "First question" }] },
+    { role: "system", content: "You are OpenCode." },
+    say("First question"),
     { role: "assistant", content: [{ type: "text", text: "First answer" }] },
-    { role: "user", content: [{ type: "text", text: "Second question" }] },
+    say("Second question"),
+    say("And a third"),
   ]
+  const [first] = formatPromptForAgy(prompt, false)
+  assert.ok(first?.type === "text")
+  assert.doesNotMatch(first.text, /You are OpenCode/)
+  assert.match(first.text, /First answer[\s\S]*And a third$/)
+  assert.deepEqual(formatPromptForAgy(prompt, true), [{ type: "text", text: "Second question\n\nAnd a third" }])
+})
 
-  const first = formatPromptForAgy(prompt, false, true)
-  assert.equal(first.length, 1)
-  assert.equal(first[0]?.type, "text")
-  if (first[0]?.type === "text") {
-    assert.match(first[0].text, /<opencode_system>\nBe concise\.\n<\/opencode_system>/)
-    assert.match(first[0].text, /Use ONLY the MCP tools/)
-    assert.match(first[0].text, /Second question/)
-  }
-
-  const followUp = formatPromptForAgy(prompt, true, true)
-  assert.deepEqual(followUp, [{ type: "text", text: "Second question" }])
+test("tool results that a new message overtook are still delivered", () => {
+  const [block] = formatPromptForAgy(
+    [
+      { role: "user", content: [{ type: "text", text: "Old request" }] },
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: "c", toolName: "grep", input: {} }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: "c", toolName: "grep", output: { type: "text", value: "match" } }] },
+      { role: "user", content: [{ type: "text", text: "Also this" }] },
+    ],
+    true,
+  )
+  assert.ok(block?.type === "text")
+  assert.match(block.text, /match[\s\S]*Also this$/)
+  assert.doesNotMatch(block.text, /Old request/)
 })
 
 test("formatPromptForAgy converts image, text, and binary file attachments into ACP content blocks", () => {
@@ -226,7 +236,7 @@ test("formatPromptForAgy converts image, text, and binary file attachments into 
     },
   ]
 
-  const blocks = formatPromptForAgy(prompt, true, false)
+  const blocks = formatPromptForAgy(prompt, true)
   assert.deepEqual(blocks, [
     { type: "text", text: "Inspect these attachments" },
     { type: "image", data: Buffer.from(bytes).toString("base64"), mimeType: "image/png" },
@@ -241,7 +251,7 @@ test("formatPromptForAgy converts image, text, and binary file attachments into 
   ])
 })
 
-test("formatToolCatalogForPrompt and formatPromptForAgy inline exact tool parameter signatures", () => {
+test("formatToolCatalogForPrompt gives exact tool parameter signatures", () => {
   const tools: LanguageModelV3FunctionTool[] = [
     {
       type: "function",
@@ -286,29 +296,6 @@ test("formatToolCatalogForPrompt and formatPromptForAgy inline exact tool parame
   assert.match(catalog, /`read\(path: string, limit\?: integer, offset\?: integer\)` — Read the contents of a file or directory\./)
   assert.match(catalog, /`compress\(topic: string, content: Array<\{ startId: string, endId: string \}>\)`/)
   assert.ok(computeToolCatalogSignature(tools).length > 0)
-
-  const prompt: LanguageModelV3Prompt = [
-    { role: "system", content: "System rules." },
-    { role: "user", content: [{ type: "text", text: "Check README" }] },
-  ]
-  const first = formatPromptForAgy(prompt, false, tools)
-  assert.equal(first.length, 1)
-  assert.equal(first[0]?.type, "text")
-  if (first[0]?.type === "text") {
-    assert.match(first[0].text, /<opencode_tools>/)
-    assert.match(first[0].text, /`read\(path: string/)
-  }
-
-  const unchanged = formatPromptForAgy(prompt, true, tools, false)
-  assert.deepEqual(unchanged, [{ type: "text", text: "Check README" }])
-
-  const updated = formatPromptForAgy(prompt, true, tools, true)
-  assert.equal(updated.length, 1)
-  assert.equal(updated[0]?.type, "text")
-  if (updated[0]?.type === "text") {
-    assert.match(updated[0].text, /<opencode_tools_updated>/)
-    assert.match(updated[0].text, /`read\(path: string/)
-  }
 })
 
 test("tool catalog updates send only the tools that changed", () => {
@@ -317,16 +304,13 @@ test("tool catalog updates send only the tools that changed", () => {
     name,
     inputSchema: { type: "object", properties: { [param]: { type: "string" } }, required: [param] },
   })
-  const prompt: LanguageModelV3Prompt = [{ role: "user", content: [{ type: "text", text: "Go" }] }]
   const before = [tool("read", "path"), tool("grep", "pattern"), tool("glob", "pattern")]
   const after = [tool("read", "path"), tool("grep", "query"), tool("write", "path")]
-  const [block] = formatPromptForAgy(prompt, true, after, true, before)
-  assert.equal(block?.type, "text")
-  if (block?.type !== "text") return
-  assert.match(block.text, /`grep\(query: string\)`/)
-  assert.match(block.text, /`write\(path: string\)`/)
-  assert.match(block.text, /No longer available: `glob`/)
-  assert.doesNotMatch(block.text, /`read\(/)
+  const text = formatToolCatalogChanges(before, after)
+  assert.match(text, /`grep\(query: string\)`/)
+  assert.match(text, /`write\(path: string\)`/)
+  assert.match(text, /No longer available: `glob`/)
+  assert.doesNotMatch(text, /`read\(/)
 })
 
 test("history replay keeps tool activity, trims old results and leaves the newest results whole", () => {
@@ -347,7 +331,6 @@ test("history replay keeps tool activity, trims old results and leaves the newes
       call("new"),
       result("new", newest),
     ],
-    false,
     false,
   )
   assert.equal(blocks.length, 1)
@@ -389,7 +372,7 @@ test("formatPromptForAgy caps oversized history replay so the latest user messag
     { role: "user", content: [{ type: "text", text: "LATEST_USER_REQUEST_MUST_SURVIVE" }] },
   ]
 
-  const blocks = formatPromptForAgy(prompt, false, true)
+  const blocks = formatPromptForAgy(prompt, false)
   assert.equal(blocks.length, 1)
   assert.equal(blocks[0]?.type, "text")
   if (blocks[0]?.type !== "text") return

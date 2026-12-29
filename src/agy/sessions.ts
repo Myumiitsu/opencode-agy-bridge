@@ -2,14 +2,16 @@ import { readFileSync } from "node:fs"
 import { restoreAudioType } from "../audio.ts"
 import type { LanguageModelV3FunctionTool, LanguageModelV3Prompt, LanguageModelV3ToolResultPart } from "@ai-sdk/provider"
 import type { AgyPluginOptions, EffortLevel } from "../constants.ts"
-import { AgyAcpClient, type AcpContentBlock, type AcpPromptResult, type AcpUsage } from "./acp-client.ts"
+import type { Authorize, Verdict } from "../permissions.ts"
+import { AgyAcpClient, type AgyToolCall, type AcpContentBlock, type AcpPromptResult, type AcpUsage } from "./acp-client.ts"
 import { resolveAgyBinary } from "./binary.ts"
 import { resolveAgyModelId, type CatalogModel } from "./catalog.ts"
+import { AgyCustomization, describeTools, personalInstructions, systemText } from "./customization.ts"
+import { EDIT_TOOLS, isOpenCodeTool, toOpenCodeDisplay, toolsForAgy, type NativeToolUpdate } from "./native-tools.ts"
 import { historyAnchor, messagesSince, ResumeStore, type ResumeStorage } from "./resume.ts"
 import {
   computeToolCatalogSignature,
   formatToolCatalogChanges,
-  formatToolCatalogForPrompt,
   OpenCodeToolBridge,
   toBridgeToolName,
   type BridgedToolCallEvent,
@@ -20,11 +22,30 @@ export type StepEvent =
   | { readonly type: "text-delta"; readonly text: string }
   | { readonly type: "reasoning-delta"; readonly text: string }
   | { readonly type: "tool-call"; readonly toolCallId: string; readonly toolName: string; readonly input: string }
+  /** A tool that `agy` runs itself, shown in OpenCode. */
+  | { readonly type: "native-call"; readonly toolCallId: string; readonly toolName: string; readonly input: string }
+  | {
+      readonly type: "native-result"
+      readonly toolCallId: string
+      readonly toolName: string
+      readonly output: string
+      readonly isError: boolean
+    }
   | { readonly type: "finish"; readonly reason: "stop" | "tool-calls" | "length"; readonly usage?: AcpUsage }
   | { readonly type: "error"; readonly error: Error }
 
+/** What the plugin needs from OpenCode. Without `authorize`, every tool of `agy`'s own is refused. */
+export interface SessionHost {
+  readonly storage?: ResumeStorage
+  readonly authorize?: Authorize
+  /** The prompt of an OpenCode agent such as `explore` or one the user defined, if it has one. */
+  readonly agentPrompt?: (agent: string) => Promise<string | undefined>
+}
+
 export interface SessionRunRequest {
   readonly sessionID?: string
+  readonly agent?: string
+  readonly isTitle?: boolean
   readonly modelId: string
   readonly effort?: EffortLevel
   readonly prompt: LanguageModelV3Prompt
@@ -41,9 +62,30 @@ interface ActiveStep {
   settled: boolean
 }
 
+interface NativeCall {
+  readonly toolName: string
+  /** Whether a step should wait for this call before it hands other calls to OpenCode. */
+  readonly holdsStep: boolean
+  done: boolean
+}
+
 interface WorkerEntry {
   readonly client: AgyAcpClient
   readonly bridge: OpenCodeToolBridge
+  readonly customization: AgyCustomization
+  /** Calls of `agy`'s own tools in this turn, by call ID. */
+  readonly nativeCalls: Map<string, NativeCall>
+  /** OpenCode's answers for those calls. */
+  readonly verdicts: Map<string, Promise<Verdict>>
+  readonly allowed: Set<string>
+  /** Aborted when the turn is cancelled, to withdraw open permission questions. */
+  checks: AbortController
+  /** The turn was cancelled; whatever `agy` still sends for it is ignored. */
+  cancelled: boolean
+  /** The user sent a message while `agy` works, so end the step after the current tool. */
+  steered: boolean
+  /** Events that arrived while OpenCode was running a tool, for the next step. */
+  betweenSteps: StepEvent[]
   inFlightTurn: Promise<AcpPromptResult> | undefined
   activeStep: ActiveStep | undefined
   cumulativeTurnUsage: AcpUsage | undefined
@@ -60,6 +102,8 @@ interface WorkerEntry {
   lastHistoryChars: number
   /** History OpenCode has since pruned or compressed, but which `agy` still holds. */
   staleHistoryChars: number
+  /** Identifies the newest message `agy` received, which a stopped turn leaves without a reply. */
+  lastReceived: string | undefined
   /** Set on a worker that reopened a saved conversation: the messages `agy` has not seen yet. */
   unseen: LanguageModelV3Prompt | undefined
   /** Saves how far `agy` has got, called when a step completes. */
@@ -73,6 +117,9 @@ const MEDIA_INTERRUPT_REASON =
 /** First text of the user message OpenCode adds after tool results that returned images or PDFs. */
 const TOOL_MEDIA_MARKER = "Attached media from tool result:"
 const TOOL_BATCH_WINDOW_MS = 15
+/** How long OpenCode's tools wait for `agy`'s own tools from the same round, so one step shows both. */
+const NATIVE_WAIT_MS = 20_000
+const STEP_HOLDING_TOOLS = new Set(["read_file", "write_file", "edit_file", "run_command", "search_web"])
 
 /** Ignore small shrinkage, such as reminders that plugins add to one request and drop from the next. */
 const MIN_HISTORY_DROP_CHARS = 4_000
@@ -98,12 +145,14 @@ export class AgySessionManager {
 
   private readonly cwd: string
   private readonly options: AgyPluginOptions
+  private readonly host: SessionHost
   private readonly resumeStore: ResumeStore
 
-  constructor(cwd: string, options: AgyPluginOptions, storage?: ResumeStorage) {
+  constructor(cwd: string, options: AgyPluginOptions, host: SessionHost = {}) {
     this.cwd = cwd
     this.options = options
-    this.resumeStore = new ResumeStore(storage)
+    this.host = host
+    this.resumeStore = new ResumeStore(host.storage)
   }
 
   setCatalog(models: readonly CatalogModel[], binaryPath?: string): void {
@@ -111,7 +160,8 @@ export class AgySessionManager {
     if (binaryPath) this.binaryPath = binaryPath
   }
 
-  async run(request: SessionRunRequest): Promise<void> {
+  async run(input: SessionRunRequest): Promise<void> {
+    const request = { ...input, tools: describeTools(toolsForAgy(input.tools), input.prompt) }
     const binary = this.binaryPath ?? resolveAgyBinary(this.options)?.path
     if (!binary) {
       throw new Error(
@@ -140,8 +190,7 @@ export class AgySessionManager {
     const toolResults = extractTrailingToolResults(request.prompt)
     const canResume =
       worker.inFlightTurn !== undefined &&
-      (worker.bridge.hasPending() || worker.queuedToolCalls.length > 0) &&
-      toolResults.length > 0
+      toolResults.some((result) => worker!.bridge.isPending(result.toolCallId))
 
     // `agy` keeps its own copy of the conversation, so history that OpenCode compresses or prunes
     // stays in `agy`'s context until the worker is replaced and seeded with the shorter history.
@@ -153,11 +202,7 @@ export class AgySessionManager {
       !canResume &&
       (worker.activeStep !== undefined || !(await this.interrupt(worker, "Aborted by user.")))
 
-    const needsRebuild =
-      shouldRebuildForStaleHistory(staleChars, historyChars) ||
-      unfinished ||
-      // Tool results with no paused call to receive them would otherwise be lost.
-      (worker.initializedWithPrompt && !worker.unseen && !canResume && toolResults.length > 0)
+    const needsRebuild = shouldRebuildForStaleHistory(staleChars, historyChars) || unfinished
 
     if (needsRebuild) {
       await this.retire(request.sessionID)
@@ -170,7 +215,9 @@ export class AgySessionManager {
     this.trackProgress(request.sessionID, worker, request)
 
     this.clearIdleTimer(worker)
+    worker.steered = false
     worker.bridge.setTools(request.tools)
+    await this.writeInstructions(worker, request)
 
     // Case 1: Resuming an in-flight ACP turn with new OpenCode tool-results.
     const media = extractToolMedia(request.prompt)
@@ -185,6 +232,7 @@ export class AgySessionManager {
         worker = await this.openWorker(request.sessionID, binary, request)
         worker.lastHistoryChars = historyChars
         this.trackProgress(request.sessionID, worker, request)
+        await this.writeInstructions(worker, request)
       }
     } else if (canResume && !needsRebuild) {
       await this.runStep(worker, request.emit, request.signal, () => {
@@ -201,13 +249,16 @@ export class AgySessionManager {
     await worker.client.ensureModel(agyModelId, effort)
     const toolSig = computeToolCatalogSignature(request.tools)
     const toolsChanged = worker.initializedWithPrompt && toolSig !== worker.lastToolCatalogSignature
+    const changes = toolsChanged ? formatToolCatalogChanges(worker.lastTools, request.tools) : ""
+    const notice = changes ? `The tools of the \`opencode\` MCP server changed. Call new ones with \`call_mcp_tool\`.\n${changes}` : ""
     const unseen = worker.unseen
     worker.unseen = undefined
     const promptBlocks =
       mediaPrompt ??
       (unseen
-        ? formatResumedPrompt(unseen, toolsChanged ? request.tools : [])
-        : formatPromptForAgy(request.prompt, worker.initializedWithPrompt, request.tools, toolsChanged, worker.lastTools))
+        ? formatResumedPrompt(unseen, notice)
+        : formatPromptForAgy(request.prompt, worker.initializedWithPrompt, notice, worker.lastReceived))
+    worker.lastReceived = historyAnchor(request.prompt).at(-1)
     // A media prompt carries no tool notice, so leave the signature for the next regular prompt.
     if (!mediaPrompt) {
       worker.initializedWithPrompt = true
@@ -218,6 +269,10 @@ export class AgySessionManager {
     await this.runStep(worker, request.emit, request.signal, () => {
       worker!.cumulativeTurnUsage = undefined
       worker!.pendingStepUsage = undefined
+      worker!.cancelled = false
+      worker!.nativeCalls.clear()
+      worker!.verdicts.clear()
+      worker!.allowed.clear()
       const turn = worker!.client.prompt(promptBlocks, request.signal)
       worker!.inFlightTurn = turn
       turn.then(
@@ -228,14 +283,10 @@ export class AgySessionManager {
             worker!.cumulativeTurnUsage = mergeAcpUsage(worker!.cumulativeTurnUsage, result.usage)
           }
           const step = worker!.activeStep
-          if (step && !step.settled) {
-            step.settled = true
-            worker!.activeStep = undefined
+          if (step) {
+            step.latestUsage = accumulateStepUsage(step.latestUsage, finalDelta)
             if (result.stopReason !== "cancelled") worker!.saveProgress?.(true)
-            const reason = result.stopReason === "max_tokens" ? "length" : "stop"
-            const measured = accumulateStepUsage(step.latestUsage, finalDelta)
-            step.emit({ type: "finish", reason, usage: stepUsageOrCarried(measured, worker!.lastContextUsed) })
-            step.resolve()
+            this.finishStep(worker!, result.stopReason === "max_tokens" ? "length" : "stop")
           }
           worker!.cumulativeTurnUsage = undefined
           worker!.pendingStepUsage = undefined
@@ -260,10 +311,7 @@ export class AgySessionManager {
   /** Cancels the in-flight turn but keeps the worker. Returns false if the worker is unusable. */
   private async interrupt(worker: WorkerEntry, reason: string): Promise<boolean> {
     const turn = worker.inFlightTurn
-    // Cancel first so releasing paused tool calls cannot start another model request.
-    worker.client.cancel()
-    worker.bridge.cancelAll(reason)
-    this.clearToolBatchTimer(worker)
+    this.cancelTurn(worker, reason)
 
     let timer: ReturnType<typeof setTimeout> | undefined
     const settled = await Promise.race([
@@ -277,11 +325,30 @@ export class AgySessionManager {
     ])
     clearTimeout(timer)
 
-    worker.queuedToolCalls.length = 0
     worker.pendingStepUsage = undefined
     // The settled turn scheduled an idle timeout.
     this.clearIdleTimer(worker)
     return settled && worker.client.isAlive
+  }
+
+  /** Tells `agy` to stop and withdraws everything that waits for an answer. */
+  private cancelTurn(worker: WorkerEntry, reason: string): void {
+    worker.cancelled = true
+    // Cancel first so releasing paused tool calls cannot start another model request.
+    worker.client.cancel()
+    worker.bridge.cancelAll(reason)
+    worker.checks.abort()
+    worker.checks = new AbortController()
+    this.clearToolBatchTimer(worker)
+    worker.queuedToolCalls.length = 0
+    worker.betweenSteps.length = 0
+  }
+
+  /** The user sent a message that should reach the model as soon as the current tool ends. */
+  steer(sessionID: string): void {
+    const worker = this.workers.get(sessionID)
+    if (!worker?.activeStep) return
+    worker.steered = true
   }
 
   /**
@@ -311,12 +378,9 @@ export class AgySessionManager {
     if (!worker) return
     this.workers.delete(sessionID)
     this.clearIdleTimer(worker)
-    this.clearToolBatchTimer(worker)
-    worker.queuedToolCalls.length = 0
-    // Cancel first so releasing paused tool calls cannot start another model request.
-    if (worker.inFlightTurn) worker.client.cancel()
-    worker.bridge.cancelAll("Session retired.")
+    if (worker.inFlightTurn) this.cancelTurn(worker, "Session retired.")
     await Promise.allSettled([worker.client.stop(), worker.bridge.close()])
+    worker.customization.remove()
   }
 
   async disposeAll(): Promise<void> {
@@ -381,10 +445,25 @@ export class AgySessionManager {
     bridge.setTools(tools)
     await bridge.start()
 
-    const client = new AgyAcpClient(binaryPath, this.cwd, this.options)
+    const customization = new AgyCustomization({ url: bridge.url, token: bridge.token })
+    const check = (call: AgyToolCall) => this.check(sessionID, worker, call)
+    bridge.setPermissionHandler(check)
+    const client = new AgyAcpClient(binaryPath, this.cwd, this.options, {
+      customizationDir: customization.dir,
+      // The hook has normally answered for this call already.
+      approve: async (call) => (await (worker.verdicts.get(call.id) ?? check(call))).decision === "allow",
+    })
     const worker: WorkerEntry = {
       client,
       bridge,
+      customization,
+      nativeCalls: new Map(),
+      verdicts: new Map(),
+      allowed: new Set(),
+      checks: new AbortController(),
+      cancelled: false,
+      steered: false,
+      betweenSteps: [],
       inFlightTurn: undefined,
       activeStep: undefined,
       cumulativeTurnUsage: undefined,
@@ -398,6 +477,7 @@ export class AgySessionManager {
       lastTools: [],
       lastHistoryChars: 0,
       staleHistoryChars: 0,
+      lastReceived: undefined,
       unseen: undefined,
       saveProgress: undefined,
     }
@@ -416,14 +496,13 @@ export class AgySessionManager {
         }
         return
       }
-      const step = worker.activeStep
-      if (!step || step.settled) return
-      step.emit(event)
+      if (event.type === "native-tool") this.handleNativeTool(worker, event.update)
+      else this.deliver(worker, event)
     })
 
     bridge.setToolCallHandler((call) => {
       worker.queuedToolCalls.push(call)
-      if (!worker.activeStep || worker.activeStep.settled) return
+      if (!worker.activeStep) return
       if (!worker.toolBatchTimer) {
         worker.toolBatchTimer = setTimeout(() => {
           worker.toolBatchTimer = undefined
@@ -434,9 +513,12 @@ export class AgySessionManager {
     })
 
     try {
+      // Rules present when `agy` starts are certain to apply to the first message.
+      customization.setInstructions([])
       await client.start([bridge.mcpServerConfig()], resumeSessionId)
     } catch (error) {
       await Promise.allSettled([client.stop(), bridge.close()])
+      customization.remove()
       throw error
     }
 
@@ -444,28 +526,139 @@ export class AgySessionManager {
     return worker
   }
 
-  private flushQueuedToolCalls(worker: WorkerEntry): void {
-    this.clearToolBatchTimer(worker)
+  /** Gives the user's own instruction files, and the agent's if it has any, to `agy` as rules. */
+  private async writeInstructions(worker: WorkerEntry, request: SessionRunRequest): Promise<void> {
+    const role = request.agent ? await this.host.agentPrompt?.(request.agent).catch(() => undefined) : undefined
+    worker.customization.setInstructions([
+      ...personalInstructions(request.prompt, this.cwd),
+      ...(role ? [{ path: `the "${request.agent}" agent`, text: role }] : []),
+    ])
+  }
+
+  private deliver(worker: WorkerEntry, event: StepEvent): void {
+    if (worker.cancelled) return
+    if (worker.activeStep) worker.activeStep.emit(event)
+    else worker.betweenSteps.push(event)
+  }
+
+  /** Asks OpenCode whether `agy` may run one of its own tools. */
+  private check(sessionID: string, worker: WorkerEntry, call: AgyToolCall): Promise<Verdict> {
+    if (isOpenCodeTool(call.name, call.args)) return Promise.resolve({ decision: "allow" })
+    const verdict = this.decide(sessionID, worker, call)
+    worker.verdicts.set(call.id, verdict)
+    return verdict
+  }
+
+  private async decide(sessionID: string, worker: WorkerEntry, call: AgyToolCall): Promise<Verdict> {
+    const refused = { decision: "deny", reason: "Stopped by the user." } as const
+    const { signal } = worker.checks
+    if (worker.cancelled) return refused
+    if (!this.host.authorize) return { decision: "deny", reason: "OpenCode's permissions are not available." }
+    const verdict = await this.host.authorize({ sessionID, callId: call.id, name: call.name, args: call.args, signal })
+    if (signal.aborted) return refused
+    if (verdict.decision === "allow") worker.allowed.add(call.id)
+    else if (verdict.stop) {
+      const native = worker.nativeCalls.get(call.id)
+      if (native) this.closeNativeCall(worker, call.id, native, verdict.reason, true)
+      this.endTurnEarly(worker, "Stopped because the user declined a tool call.")
+    }
+    return verdict
+  }
+
+  private handleNativeTool(worker: WorkerEntry, update: NativeToolUpdate): void {
+    // `agy` ends its turn with the question as text, so there is nothing to show for the call.
+    if (worker.cancelled || update.name === "ask_question") return
+    const finished = update.status !== "running"
+    let call = worker.nativeCalls.get(update.id)
+    if (!call) {
+      if (!finished && Object.keys(update.input).length === 0) return
+      const { toolName, input } = toOpenCodeDisplay(update.name, update.input)
+      call = { toolName, holdsStep: STEP_HOLDING_TOOLS.has(update.name), done: false }
+      worker.nativeCalls.set(update.id, call)
+      this.deliver(worker, { type: "native-call", toolCallId: update.id, toolName, input: JSON.stringify(input) })
+    }
+    if (!finished) return
+
+    if (update.status === "completed" && EDIT_TOOLS.has(update.name) && !worker.allowed.has(update.id)) {
+      // `agy` runs a tool anyway if its permission hook breaks. Stop at once and say so.
+      this.closeNativeCall(worker, update.id, call, "This edit ran without OpenCode's permission check.", true)
+      const step = worker.activeStep
+      this.cancelTurn(worker, "Stopped: the permission check did not run.")
+      this.failStep(
+        worker,
+        step,
+        new Error(`agy changed ${String(update.input.Path)} without OpenCode's permission check, so it was stopped. Review that file.`),
+      )
+      return
+    }
+    this.closeNativeCall(worker, update.id, call, update.output, update.status === "failed")
+    if (this.waitsForNative(worker)) return
+    if (worker.steered) this.endTurnEarly(worker, "Interrupted by a new message from the user.")
+    else if (worker.queuedToolCalls.length > 0) this.flushQueuedToolCalls(worker)
+  }
+
+  private waitsForNative(worker: WorkerEntry): boolean {
+    return [...worker.nativeCalls.values()].some((call) => call.holdsStep && !call.done)
+  }
+
+  private closeNativeCall(worker: WorkerEntry, id: string, call: NativeCall, output: string, isError: boolean): void {
+    if (call.done) return
+    call.done = true
+    this.deliver(worker, {
+      type: "native-result",
+      toolCallId: id,
+      toolName: call.toolName,
+      output: worker.bridge.fit(output),
+      isError,
+    })
+  }
+
+  /** Cancels the turn but completes the step, so OpenCode keeps everything done so far. */
+  private endTurnEarly(worker: WorkerEntry, reason: string): void {
     const step = worker.activeStep
-    if (!step || step.settled || worker.queuedToolCalls.length === 0) return
-    const batch = worker.queuedToolCalls.splice(0, worker.queuedToolCalls.length)
+    if (!step) return
+    this.closeOpenNativeCalls(worker, reason, true)
+    worker.saveProgress?.(true)
+    this.cancelTurn(worker, reason)
+    this.finishStep(worker, "stop")
+  }
+
+  /** OpenCode needs a result for every call before a step ends. */
+  private closeOpenNativeCalls(worker: WorkerEntry, output: string, isError: boolean): void {
+    for (const [id, call] of worker.nativeCalls) this.closeNativeCall(worker, id, call, output, isError)
+  }
+
+  private finishStep(worker: WorkerEntry, reason: "stop" | "tool-calls" | "length"): void {
+    const step = worker.activeStep
+    if (!step) return
+    this.closeOpenNativeCalls(worker, "Still running when this step ended. `agy` receives the result itself.", false)
     step.settled = true
     worker.activeStep = undefined
-    worker.saveProgress?.(false)
-    for (const call of batch) {
-      step.emit({
-        type: "tool-call",
-        toolCallId: call.toolCallId,
-        toolName: call.toolName,
-        input: call.input,
-      })
-    }
-    step.emit({
-      type: "finish",
-      reason: "tool-calls",
-      usage: stepUsageOrCarried(step.latestUsage, worker.lastContextUsed),
-    })
+    step.emit({ type: "finish", reason, usage: stepUsageOrCarried(step.latestUsage, worker.lastContextUsed) })
     step.resolve()
+  }
+
+  private failStep(worker: WorkerEntry, step: ActiveStep | undefined, error: Error): void {
+    if (!step || step.settled) return
+    step.settled = true
+    worker.activeStep = undefined
+    step.reject(error)
+  }
+
+  private flushQueuedToolCalls(worker: WorkerEntry, waited = false): void {
+    this.clearToolBatchTimer(worker)
+    const step = worker.activeStep
+    if (!step || worker.queuedToolCalls.length === 0) return
+    if (!waited && this.waitsForNative(worker)) {
+      worker.toolBatchTimer = setTimeout(() => this.flushQueuedToolCalls(worker, true), NATIVE_WAIT_MS)
+      worker.toolBatchTimer.unref?.()
+      return
+    }
+    worker.saveProgress?.(false)
+    for (const call of worker.queuedToolCalls.splice(0)) {
+      step.emit({ type: "tool-call", toolCallId: call.toolCallId, toolName: call.toolName, input: call.input })
+    }
+    this.finishStep(worker, "tool-calls")
   }
 
   private clearToolBatchTimer(worker: WorkerEntry): void {
@@ -504,15 +697,14 @@ export class AgySessionManager {
       }
       worker.pendingStepUsage = undefined
       worker.activeStep = step
+      if (!worker.cancelled) for (const event of worker.betweenSteps) emit(event)
+      worker.betweenSteps.length = 0
 
       const onAbort = () => {
         if (step.settled) return
         step.settled = true
         worker.activeStep = undefined
-        this.clearToolBatchTimer(worker)
-        worker.queuedToolCalls.length = 0
-        worker.bridge.cancelAll("Aborted by user.")
-        worker.client.cancel()
+        this.cancelTurn(worker, "Aborted by user.")
         cleanup()
         reject(new Error("Aborted"))
       }
@@ -542,19 +734,27 @@ export class AgySessionManager {
     effort: EffortLevel,
     request: SessionRunRequest,
   ): Promise<void> {
-    const client = new AgyAcpClient(binaryPath, this.cwd, this.options)
+    // Titles and summaries need no tools, so all of `agy`'s own are refused.
+    const bridge = new OpenCodeToolBridge()
+    bridge.setPermissionHandler(async () => ({ decision: "deny", reason: "Answer without using tools." }))
+    await bridge.start()
+    const customization = new AgyCustomization({ url: bridge.url, token: bridge.token })
+    const client = new AgyAcpClient(binaryPath, this.cwd, this.options, {
+      customizationDir: customization.dir,
+      approve: async () => false,
+    })
     let latestUsage: AcpUsage | undefined
     client.setUpdateHandler((event) => {
       if (event.type === "usage") {
         latestUsage = mergeAcpUsage(latestUsage, event.usage)
         return
       }
-      request.emit(event)
+      if (event.type !== "native-tool") request.emit(event)
     })
     try {
       await client.start([])
       await client.ensureModel(agyModelId, effort)
-      const promptBlocks = formatPromptForAgy(request.prompt, false, false)
+      const promptBlocks = formatPromptForAgy(request.prompt, false, request.isTitle ? systemText(request.prompt) : "")
       const result = await client.prompt(promptBlocks, request.signal)
       request.emit({
         type: "finish",
@@ -562,7 +762,8 @@ export class AgySessionManager {
         usage: mergeAcpUsage(latestUsage, result.usage),
       })
     } finally {
-      await client.stop()
+      await Promise.allSettled([client.stop(), bridge.close()])
+      customization.remove()
     }
   }
 
@@ -764,7 +965,7 @@ export function diffTurnUsage(
 
 /**
  * Combines multiple internal LLM-call deltas that occur within a single OpenCode step
- * (e.g. if `agy` retries after a rejected built-in tool). Keeps the latest LLM call's
+ * (e.g. while `agy` uses its own tools). Keeps the latest LLM call's
  * input/context counts so the context meter reflects actual occupancy, while summing outputs.
  */
 export function accumulateStepUsage(
@@ -785,77 +986,41 @@ export function accumulateStepUsage(
   }
 }
 
+/** `notice` is text to put before the messages. */
 export function formatPromptForAgy(
   prompt: LanguageModelV3Prompt,
   sessionAlreadyInitialized: boolean,
-  toolsOrHasTools: boolean | readonly LanguageModelV3FunctionTool[],
-  toolsChanged = false,
-  previousTools: readonly LanguageModelV3FunctionTool[] = [],
+  notice = "",
+  lastReceived?: string,
 ): AcpContentBlock[] {
-  const blocks: AcpContentBlock[] = []
-  const tools = Array.isArray(toolsOrHasTools) ? toolsOrHasTools : []
-  const hasOpenCodeTools = Array.isArray(toolsOrHasTools) ? tools.length > 0 : Boolean(toolsOrHasTools)
-
   if (!sessionAlreadyInitialized) {
-    const systemTexts = prompt
-      .filter((msg) => msg.role === "system")
-      .map((msg) => msg.content.trim())
-      .filter(Boolean)
-
-    if (systemTexts.length > 0) {
-      blocks.push({ type: "text", text: `<opencode_system>\n${systemTexts.join("\n\n")}\n</opencode_system>` })
-    }
-
-    if (hasOpenCodeTools) {
-      const catalog = formatToolCatalogForPrompt(tools)
-      const toolGuide = catalog
-        ? `Use ONLY the MCP tools provided by the \`opencode\` MCP server for workspace file access, shell commands, and external MCP integrations. Never use built-in local tools directly.\n\n<opencode_tools>\nCall these via \`call_mcp_tool\` with \`ServerName: "opencode"\` and \`ToolName: "<name>"\`. Use these exact parameter names directly instead of guessing or reading schema files:\n${catalog}\n</opencode_tools>`
-        : "Use ONLY the MCP tools provided by the `opencode` MCP server for workspace file access, shell commands, and external MCP integrations. Never use built-in local tools directly."
-      blocks.push({ type: "text", text: toolGuide })
-    }
-  } else if (toolsChanged && tools.length > 0) {
-    const catalog = formatToolCatalogChanges(previousTools, tools)
-    if (catalog) {
-      blocks.push({
-        type: "text",
-        text: `<opencode_tools_updated>\nAvailable \`opencode\` MCP tools updated (call via \`call_mcp_tool\` with \`ServerName: "opencode"\`):\n${catalog}\n</opencode_tools_updated>`,
-      })
-    }
+    return withNotice(notice, prompt, "Record of the conversation so far, including tools already run.")
   }
-
-  // If the ACP session already holds conversation state, send only the latest user message.
-  if (sessionAlreadyInitialized) {
-    for (let i = prompt.length - 1; i >= 0; i--) {
-      const msg = prompt[i]!
-      if (msg.role === "user") {
-        blocks.push(...renderUserBlocks(msg.content))
-        break
-      }
-    }
-    return coalesceTextBlocks(blocks)
-  }
-
-  blocks.push(...renderReplay(
-    prompt,
-    "Record of the conversation so far, including tools already run.",
-    textBlocksByteLength(blocks),
-  ))
-  return coalesceTextBlocks(blocks)
+  // `agy` holds the conversation up to its last reply, so send only what came after it.
+  let tail = prompt.slice(prompt.findLastIndex((msg) => msg.role === "assistant") + 1)
+  // Without a reply in between, that includes the message of a turn the user stopped.
+  const received = tail.findLastIndex((msg) => msg.role === "user" && historyAnchor([msg])[0] === lastReceived)
+  if (tail.slice(received + 1).some((msg) => msg.role !== "system")) tail = tail.slice(received + 1)
+  if (tail.some((msg) => msg.role === "tool")) return formatResumedPrompt(tail, notice)
+  return coalesceTextBlocks([
+    { type: "text", text: notice },
+    ...tail.flatMap((msg) => (msg.role === "user" ? renderUserBlocks(msg.content) : [])),
+  ])
 }
 
-/** The first prompt after reopening a saved conversation: only what `agy` missed since. */
-function formatResumedPrompt(
-  unseen: LanguageModelV3Prompt,
-  changedTools: readonly LanguageModelV3FunctionTool[],
-): AcpContentBlock[] {
-  const notice = changedTools.length > 0 ? formatPromptForAgy([], true, changedTools, true) : []
+/** The next prompt after a gap: only what `agy` missed since. */
+function formatResumedPrompt(unseen: LanguageModelV3Prompt, notice: string): AcpContentBlock[] {
+  return withNotice(
+    notice,
+    unseen,
+    "What happened since your last reply, including tools already run. You may remember parts of it.",
+  )
+}
+
+function withNotice(notice: string, prompt: LanguageModelV3Prompt, intro: string): AcpContentBlock[] {
   return coalesceTextBlocks([
-    ...notice,
-    ...renderReplay(
-      unseen,
-      "What happened since your last reply, including tools already run. You may remember parts of it.",
-      textBlocksByteLength(notice),
-    ),
+    { type: "text", text: notice },
+    ...renderReplay(prompt, intro, Buffer.byteLength(notice)),
   ])
 }
 
@@ -880,7 +1045,7 @@ function renderReplay(prompt: LanguageModelV3Prompt, intro: string, usedBytes: n
 
   if (history.length > 0) {
     const historyOpen =
-      `<opencode_history>\n${intro} Make new tool calls through MCP, never by writing them in this format.`
+      `<opencode_history>\n${intro} Make new tool calls normally, never by writing them in this format.`
     const historyClose = "</opencode_history>"
     const overheadBytes =
       usedBytes +

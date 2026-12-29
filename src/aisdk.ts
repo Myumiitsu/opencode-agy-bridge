@@ -1,5 +1,6 @@
 import type { Plugin } from "@opencode/plugin"
 import {
+  AGENT_HEADER,
   PROVIDER_ID,
   PROVIDER_PACKAGE,
   REQUEST_KIND_HEADER,
@@ -25,6 +26,7 @@ export async function registerAISDK(ctx: Plugin.Context, sessions: AgySessionMan
     "model.request",
     (event) => {
       event.headers[REQUEST_KIND_HEADER] = event.kind
+      event.headers[AGENT_HEADER] = event.agent
       if (event.sessionID) {
         event.headers[SESSION_ID_HEADER] = event.sessionID
       }

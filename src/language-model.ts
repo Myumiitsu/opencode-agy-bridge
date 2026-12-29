@@ -10,7 +10,7 @@ import type {
 import {
   EFFORT_ORDER,
   PROVIDER_ID,
-  REQUEST_KIND_HEADER,
+  AGENT_HEADER, REQUEST_KIND_HEADER,
   SESSION_ID_HEADER,
   type EffortLevel,
 } from "./constants.ts"
@@ -144,6 +144,28 @@ export class AgyLanguageModel implements LanguageModelV3 {
             })
             return
           }
+          if (event.type === "native-call") {
+            closeActiveBlock()
+            controller.enqueue({
+              type: "tool-call",
+              toolCallId: event.toolCallId,
+              toolName: event.toolName,
+              input: event.input,
+              providerExecuted: true,
+            })
+            return
+          }
+          if (event.type === "native-result") {
+            closeActiveBlock()
+            controller.enqueue({
+              type: "tool-result",
+              toolCallId: event.toolCallId,
+              toolName: event.toolName,
+              result: event.output,
+              isError: event.isError,
+            })
+            return
+          }
           if (event.type === "finish") {
             closeActiveBlock()
             finished = true
@@ -170,6 +192,8 @@ export class AgyLanguageModel implements LanguageModelV3 {
         task = this.sessions
           .run({
             sessionID,
+            agent: headers[AGENT_HEADER],
+            isTitle: kind === "title",
             modelId: this.modelId,
             effort,
             prompt: options.prompt,

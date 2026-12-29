@@ -4,13 +4,22 @@ import { probeAgyStatus } from "./agy/catalog.ts"
 import { AgySessionManager } from "./agy/sessions.ts"
 import { registerAISDK } from "./aisdk.ts"
 import { registerIntegration } from "./integration.ts"
+import { createAuthorizer } from "./permissions.ts"
 import { registerProvider } from "./provider.ts"
 
 export default Plugin.define({
   id: PLUGIN_ID,
   setup: async (ctx) => {
     const options = readPluginOptions(ctx.options as Record<string, unknown> | undefined)
-    const sessions = new AgySessionManager(ctx.location.directory, options, ctx.storage)
+    const sessions = new AgySessionManager(ctx.location.directory, options, {
+      storage: ctx.storage,
+      authorize: createAuthorizer(ctx),
+      agentPrompt: async (agent) => {
+        const { data } = await ctx.agent.get({ agentID: agent })
+        const rules = typeof data.instructions === "string" ? data.instructions : data.instructions?.selected
+        return [data.system, rules].filter(Boolean).join("\n\n") || undefined
+      },
+    })
 
     const provider = await registerProvider(ctx, sessions)
     const integration = await registerIntegration(ctx)
@@ -49,6 +58,7 @@ export default Plugin.define({
             "session.execution.failed",
             "session.execution.interrupted",
             "session.deleted",
+            "session.inbox.enqueued",
           ],
           signal: controller.signal,
         })
@@ -58,6 +68,10 @@ export default Plugin.define({
             if (event.data.integrationID === PROVIDER_ID && event.data.credentialID !== null) {
               void refresh()
             }
+            continue
+          }
+          if (event.type === "session.inbox.enqueued") {
+            if (event.data.item.type === "user" && event.data.item.delivery === "steer") sessions.steer(event.data.sessionID)
             continue
           }
           if (event.type === "session.deleted") {

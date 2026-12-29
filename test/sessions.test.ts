@@ -9,7 +9,7 @@ import type { LanguageModelV3FunctionTool, LanguageModelV3Prompt } from "@ai-sdk
 import type { AgyPluginOptions } from "../src/constants.ts"
 import { AgySessionManager, type StepEvent } from "../src/agy/sessions.ts"
 
-const tools: LanguageModelV3FunctionTool[] = [{ type: "function", name: "read", inputSchema: { type: "object" } }]
+const tools: LanguageModelV3FunctionTool[] = [{ type: "function", name: "grep", inputSchema: { type: "object" } }]
 const user: LanguageModelV3Prompt[number] = { role: "user", content: [{ type: "text", text: "please read" }] }
 
 /** Runs a tool-call step, then the follow-up step that returns the tool result. */
@@ -29,7 +29,7 @@ async function toolRoundTrip(followUp: (callId: string) => LanguageModelV3Prompt
     assert.ok(call)
     const events = await run(followUp(call.toolCallId))
     const log = readFileSync(process.env.FAKE_AGY_LOG, "utf8").trim().split("\n").map((line) => JSON.parse(line))
-      .filter((entry) => entry.method !== "session/new")
+      .filter((entry) => !["initialize", "session/new"].includes(entry.method))
     return { events, log }
   } finally {
     await sessions.disposeAll()
@@ -39,10 +39,10 @@ async function toolRoundTrip(followUp: (callId: string) => LanguageModelV3Prompt
 
 const result = (callId: string, value: string): LanguageModelV3Prompt => [
   user,
-  { role: "assistant", content: [{ type: "tool-call", toolCallId: callId, toolName: "read", input: {} }] },
+  { role: "assistant", content: [{ type: "tool-call", toolCallId: callId, toolName: "grep", input: {} }] },
   {
     role: "tool",
-    content: [{ type: "tool-result", toolCallId: callId, toolName: "read", output: { type: "text", value } }],
+    content: [{ type: "tool-result", toolCallId: callId, toolName: "grep", output: { type: "text", value } }],
   },
 ]
 
@@ -148,7 +148,7 @@ test("interrupting during a tool call cancels the paused turn", async () => {
   await withFake({}, async ({ run, sessions, log }) => {
     await run([user])
     await sessions.interrupted("s")
-    assert.deepEqual(log().map((entry) => entry.method), ["session/new", "session/prompt", "session/cancel"])
+    assert.deepEqual(log().map((entry) => entry.method).slice(1), ["session/new", "session/prompt", "session/cancel"])
   })
 })
 

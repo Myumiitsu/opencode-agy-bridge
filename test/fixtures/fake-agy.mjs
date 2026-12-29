@@ -1,23 +1,65 @@
 #!/usr/bin/env node
-// Stand-in for `agy acp`: each prompt either calls the `read` tool and waits, or answers.
+// Stand-in for `agy acp`: "please read" calls OpenCode's `grep` tool and waits; "native {json}" runs
+// the listed tools of its own, asking the permission hook first; anything else is answered.
 // "please hang" waits for a cancel and "please crash" exits. FAKE_AGY_START fails the startup
 // and FAKE_AGY_RESUME=fail makes saved sessions unreadable.
-import { appendFileSync } from "node:fs"
+import { execFile } from "node:child_process"
+import { appendFileSync, readdirSync, readFileSync } from "node:fs"
+import { join } from "node:path"
 import readline from "node:readline"
 
 const log = (entry) => appendFileSync(process.env.FAKE_AGY_LOG, `${JSON.stringify({ pid: process.pid, ...entry })}\n`)
 const send = (message) => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`)
 let bridge
 let turn
+const waiting = new Map()
+const dir = process.argv[process.argv.indexOf("--add-dir") + 1]
+const update = (entry) => send({ method: "session/update", params: { sessionId: "fake", update: entry } })
+
+function runHook(toolCall) {
+  const hooks = JSON.parse(readFileSync(join(dir, ".agents", "hooks.json"), "utf8"))
+  const { command } = hooks["opencode-permissions"].PreToolUse[0].hooks[0]
+  return new Promise((resolve) => {
+    const child = execFile("sh", ["-c", command], (_error, stdout) => resolve(JSON.parse(stdout)))
+    child.stdin.end(JSON.stringify({ toolCall }))
+  })
+}
+
+/** Returns whether the turn may go on. */
+async function runNative({ id, name, args, hook = true, ask = false, ms = 0 }) {
+  const call = { toolCallId: id, name, rawInput: args }
+  update({ sessionUpdate: "tool_call", ...call, status: "in_progress" })
+  const verdict = hook ? await runHook({ id, name, args }) : { decision: "allow" }
+  log({ method: "hook", id, ...verdict })
+  if (verdict.decision !== "allow") {
+    update({ sessionUpdate: "tool_call_update", ...call, status: "failed", rawOutput: verdict.reason })
+    return
+  }
+  if (ask) {
+    const outcome = await new Promise((resolve) => {
+      waiting.set(`ask-${id}`, resolve)
+      send({
+        id: `ask-${id}`,
+        method: "session/request_permission",
+        params: { toolCall: call, options: [{ optionId: "yes", kind: "allow_once" }, { optionId: "no", kind: "reject_once" }] },
+      })
+    })
+    log({ method: "asked", id, outcome: outcome.optionId })
+  }
+  await new Promise((resolve) => setTimeout(resolve, ms))
+  update({ sessionUpdate: "tool_call_update", ...call, status: "completed", rawOutput: `ran ${name}` })
+}
 
 readline.createInterface({ input: process.stdin }).on("line", async (line) => {
-  const { id, method, params } = JSON.parse(line)
+  const { id, method, params, result } = JSON.parse(line)
+  if (!method) return waiting.get(id)?.(result.outcome)
   if (method === "initialize") {
+    log({ method, clientInfo: params.clientInfo })
     return send({ id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } } } })
   }
   if (method === "session/new" || method === "session/resume") {
     bridge = Object.fromEntries((params.mcpServers[0]?.env ?? []).map(({ name, value }) => [name, value]))
-    log({ method })
+    log({ method, args: process.argv.slice(2), meta: params._meta })
     if (method === "session/resume") {
       if (process.env.FAKE_AGY_RESUME !== "fail") return send({ id, result: { sessionId: params.sessionId } })
       return send({ id, error: { code: -32603, message: "Failed to read session" } })
@@ -36,16 +78,20 @@ readline.createInterface({ input: process.stdin }).on("line", async (line) => {
   }
   if (method !== "session/prompt") return send({ id, result: {} })
 
-  log({ method, prompt: params.prompt })
+  const rules = readdirSync(join(dir, ".agents", "rules")).map((name) => readFileSync(join(dir, ".agents", "rules", name), "utf8"))
+  log({ method, prompt: params.prompt, rules })
   turn = id
   const text = params.prompt.map((block) => block.text ?? "").join("\n")
+  const native = /native (\[.*\])/.exec(text)
+  const running = native && Promise.all(JSON.parse(native[1]).map(runNative))
   if (text.includes("please read")) {
     await fetch(`${bridge.OPENCODE_AGY_BRIDGE_URL}/tools/call`, {
       method: "POST",
       headers: { authorization: `Bearer ${bridge.OPENCODE_AGY_BRIDGE_TOKEN}` },
-      body: JSON.stringify({ name: "read", arguments: {} }),
+      body: JSON.stringify({ name: "grep", arguments: {} }),
     }).then((response) => response.json())
   }
+  await running
   if (text.includes("please crash")) {
     process.stderr.write("fake crash detail\n")
     process.exit(3)

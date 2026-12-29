@@ -3,6 +3,8 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { fileURLToPath } from "node:url"
 import type { LanguageModelV3FunctionTool } from "@ai-sdk/provider"
 import { MCP_SERVER_NAME } from "../constants.ts"
+import type { Verdict } from "../permissions.ts"
+import type { AgyToolCall } from "./acp-client.ts"
 import { ToolOutputStore } from "./tool-output.ts"
 
 export interface McpToolDefinition {
@@ -82,9 +84,7 @@ function summarizeDescription(description?: string): string {
 
 /**
  * Renders a compact, exact-parameter-name catalog of OpenCode's bridged tools.
- * Because `agy acp` exposes MCP servers lazily (hiding schemas in files that are
- * unreachable when built-in `agy` tools are blocked), injecting this compact catalog
- * prevents parameter-name guessing errors (e.g., `filePath` vs `path`) on the first call.
+ * `agy` lists MCP tools when a session starts, so this is how it learns of later changes.
  */
 export function formatToolCatalogForPrompt(tools: readonly LanguageModelV3FunctionTool[]): string {
   return [...toolCatalogLines(tools).values()].join("\n")
@@ -157,6 +157,7 @@ export class OpenCodeToolBridge {
   private pending = new Map<string, PendingCall>()
   private readonly outputs = new ToolOutputStore()
   private onToolCall: ((event: BridgedToolCallEvent) => void) | undefined
+  private onPermission: ((call: AgyToolCall) => Promise<Verdict>) | undefined
 
   get url(): string {
     return `http://127.0.0.1:${this.port}`
@@ -183,6 +184,15 @@ export class OpenCodeToolBridge {
 
   setToolCallHandler(handler: ((event: BridgedToolCallEvent) => void) | undefined): void {
     this.onToolCall = handler
+  }
+
+  /** Answers the hook that `agy` runs before each of its tool calls. */
+  setPermissionHandler(handler: (call: AgyToolCall) => Promise<Verdict>): void {
+    this.onPermission = handler
+  }
+
+  isPending(toolCallId: string): boolean {
+    return this.pending.has(toolCallId)
   }
 
   hasPending(): boolean {
@@ -289,6 +299,21 @@ export class OpenCodeToolBridge {
 
       res.writeHead(200, { "content-type": "application/json" })
       res.end(JSON.stringify(result))
+      return
+    }
+
+    if (req.url === "/permission") {
+      const call = (body.toolCall ?? {}) as Partial<AgyToolCall>
+      let verdict: Verdict = { decision: "deny", reason: "OpenCode could not check this tool call." }
+      try {
+        if (this.onPermission && call.id && call.name) {
+          verdict = await this.onPermission({ id: call.id, name: call.name, args: call.args ?? {} })
+        }
+      } catch {
+        // Keep the refusal: an unchecked call must not run.
+      }
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(JSON.stringify(verdict))
       return
     }
 

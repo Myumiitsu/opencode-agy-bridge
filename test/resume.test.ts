@@ -10,7 +10,7 @@ import { AgySessionManager, type StepEvent } from "../src/agy/sessions.ts"
 type Message = LanguageModelV3Prompt[number]
 const say = (text: string): Message => ({ role: "user", content: [{ type: "text", text }] })
 const reply = (text: string): Message => ({ role: "assistant", content: [{ type: "text", text }] })
-const readTool: LanguageModelV3FunctionTool = { type: "function", name: "read", inputSchema: { type: "object" } }
+const readTool: LanguageModelV3FunctionTool = { type: "function", name: "grep", inputSchema: { type: "object" } }
 
 /** Each `run` uses a new manager on the same storage, as after an OpenCode restart. */
 async function withRestarts(
@@ -32,7 +32,7 @@ async function withRestarts(
     remove: async (key: string) => void stored.delete(key),
   }
   const manager = () =>
-    new AgySessionManager(dir, { agyPath: fileURLToPath(new URL("./fixtures/fake-agy.mjs", import.meta.url)) }, storage)
+    new AgySessionManager(dir, { agyPath: fileURLToPath(new URL("./fixtures/fake-agy.mjs", import.meta.url)) }, { storage })
   const log = () => readFileSync(logPath, "utf8").trim().split("\n").map((line) => JSON.parse(line))
   try {
     await body({
@@ -47,7 +47,7 @@ async function withRestarts(
         }
         return events
       },
-      calls: () => log().map((entry) => entry.method).filter((method) => method !== "session/cancel"),
+      calls: () => log().map((entry) => entry.method).filter((method) => ["session/new", "session/resume", "session/prompt"].includes(method)),
       lastPrompt: () => log().filter((entry) => entry.prompt).at(-1).prompt.map((b: { text?: string }) => b.text ?? "").join("\n"),
       forget: async () => {
         const sessions = manager()
@@ -75,8 +75,8 @@ test("a restart during a tool call resumes with the tool result", async () => {
     const call = (await run([say("please read")])).find((event) => event.type === "tool-call")!
     await run([
       say("please read"),
-      { role: "assistant", content: [{ type: "tool-call", toolCallId: call.toolCallId, toolName: "read", input: {} }] },
-      { role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: "read", output: { type: "text", value: "file body" } }] },
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: call.toolCallId, toolName: "grep", input: {} }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: "grep", output: { type: "text", value: "file body" } }] },
       say("continue"),
     ])
     assert.equal(calls()[2], "session/resume")

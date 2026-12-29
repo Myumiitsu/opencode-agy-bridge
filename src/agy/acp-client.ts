@@ -1,7 +1,9 @@
+import { readFileSync } from "node:fs"
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
 import readline from "node:readline"
-import { MCP_SERVER_NAME, type AgyPluginOptions, type EffortLevel } from "../constants.ts"
+import { MCP_SERVER_NAME, PLUGIN_ID, type AgyPluginOptions, type EffortLevel } from "../constants.ts"
 import { buildAgyEnv } from "./binary.ts"
+import { isOpenCodeTool, parseNativeToolUpdate, type NativeToolUpdate } from "./native-tools.ts"
 
 export interface AcpMcpServerConfig {
   readonly name: string
@@ -36,6 +38,20 @@ export type AcpUpdateEvent =
   | { readonly type: "text-delta"; readonly text: string }
   | { readonly type: "reasoning-delta"; readonly text: string }
   | { readonly type: "usage"; readonly usage: AcpUsage }
+  | { readonly type: "native-tool"; readonly update: NativeToolUpdate }
+
+export interface AgyToolCall {
+  readonly id: string
+  readonly name: string
+  readonly args: Record<string, unknown>
+}
+
+export interface AcpClientHost {
+  /** Folder with the permission hook and the user's instructions. */
+  readonly customizationDir: string
+  /** Decides a tool call that `agy` itself asks about. */
+  readonly approve: (call: AgyToolCall) => Promise<boolean>
+}
 
 export interface AcpPromptResult {
   readonly stopReason: string
@@ -43,6 +59,13 @@ export interface AcpPromptResult {
 }
 
 const START_TIMEOUT_MS = 60_000
+const CLIENT_INFO = {
+  name: PLUGIN_ID,
+  title: "AGY Bridge for OpenCode",
+  version: (JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version: string }).version,
+}
+/** Shows OpenCode's tools to the model directly instead of behind a lookup. */
+const SESSION_META = { antigravity: { eagerMcpServers: [MCP_SERVER_NAME] } }
 const SIGN_IN_HINT = "Antigravity CLI (`agy`) is not signed in. Run `agy login` in your terminal, then try again."
 
 /** `exitCode` stays null for a process killed by a signal. */
@@ -63,9 +86,8 @@ interface PermissionOption {
 
 /**
  * JSON-RPC 2.0 stdio client for `agy acp`.
- * Enforces strict permission gating: only tools served by the plugin's own `opencode`
- * MCP bridge are auto-approved (because OpenCode itself gates their execution); all
- * built-in `agy` tools are rejected so `agy` never runs tools behind OpenCode's back.
+ * Permission requests for tools served by the plugin's own `opencode` MCP bridge are approved,
+ * because OpenCode gates their execution; the host decides about `agy`'s own tools.
  */
 export class AgyAcpClient {
   private child: ChildProcessWithoutNullStreams | undefined
@@ -81,8 +103,10 @@ export class AgyAcpClient {
   private readonly binaryPath: string
   private readonly cwd: string
   private readonly options: AgyPluginOptions
+  private readonly host: AcpClientHost
 
-  constructor(binaryPath: string, cwd: string, options: AgyPluginOptions) {
+  constructor(binaryPath: string, cwd: string, options: AgyPluginOptions, host: AcpClientHost) {
+    this.host = host
     this.binaryPath = binaryPath
     this.cwd = cwd
     this.options = options
@@ -109,9 +133,9 @@ export class AgyAcpClient {
   async start(mcpServers: readonly AcpMcpServerConfig[], resumeSessionId?: string): Promise<void> {
     if (this.child) return
     const args = ["acp"]
-    if (this.options.sandbox !== false) args.push("--sandbox")
-    if (this.options.disableTelemetry !== false) args.push("--disable-telemetry")
-    args.push("--include-default-customizations=false")
+    if (this.options.sandbox) args.push("--sandbox")
+    if (this.options.disableTelemetry) args.push("--disable-telemetry")
+    args.push("--include-default-customizations=false", "--add-dir", this.host.customizationDir)
     if (this.options.extraArgs?.length) args.push(...this.options.extraArgs)
 
     const child = spawn(this.binaryPath, args, {
@@ -167,6 +191,7 @@ export class AgyAcpClient {
   private async handshake(mcpServers: readonly AcpMcpServerConfig[], resumeSessionId?: string): Promise<void> {
     const init = (await this.rpc("initialize", {
       protocolVersion: 1,
+      clientInfo: CLIENT_INFO,
       clientCapabilities: {},
     })) as {
       protocolVersion?: number
@@ -178,7 +203,12 @@ export class AgyAcpClient {
 
     if (resumeSessionId && init.agentCapabilities?.sessionCapabilities?.resume) {
       try {
-        await this.rpc("session/resume", { sessionId: resumeSessionId, cwd: this.cwd, mcpServers })
+        await this.rpc("session/resume", {
+          sessionId: resumeSessionId,
+          cwd: this.cwd,
+          mcpServers,
+          _meta: SESSION_META,
+        })
         this.sessionId = resumeSessionId
         this.resumedSession = true
         return
@@ -190,6 +220,7 @@ export class AgyAcpClient {
     const created = (await this.rpc("session/new", {
       cwd: this.cwd,
       mcpServers,
+      _meta: SESSION_META,
     })) as { sessionId?: string }
     if (!created?.sessionId) {
       throw new Error("agy ACP session/new did not return a sessionId")
@@ -357,20 +388,21 @@ export class AgyAcpClient {
   private handleServerRequest(id: unknown, method: string, params: Record<string, unknown>): void {
     if (method === "session/request_permission") {
       const toolCall = (params.toolCall ?? {}) as {
-        title?: string
-        rawInput?: { ServerName?: string; serverName?: string }
+        toolCallId?: string
+        name?: string
+        rawInput?: Record<string, unknown>
       }
+      const args = toolCall.rawInput ?? {}
       const options = Array.isArray(params.options) ? (params.options as PermissionOption[]) : []
-      const serverName = toolCall.rawInput?.ServerName ?? toolCall.rawInput?.serverName
-      const isBridgedOpenCodeTool = serverName === MCP_SERVER_NAME
-
-      const targetKind = isBridgedOpenCodeTool ? "allow_once" : "reject_once"
-      const chosen = options.find((opt) => opt.kind === targetKind)
-      const outcome = chosen
-        ? { outcome: "selected", optionId: chosen.optionId }
-        : { outcome: "cancelled" }
-
-      this.send({ jsonrpc: "2.0", id, result: { outcome } })
+      const answer = (allowed: boolean) => {
+        const chosen = options.find((opt) => opt.kind === (allowed ? "allow_once" : "reject_once"))
+        const outcome = chosen ? { outcome: "selected", optionId: chosen.optionId } : { outcome: "cancelled" }
+        this.send({ jsonrpc: "2.0", id, result: { outcome } })
+      }
+      if (isOpenCodeTool(toolCall.name, args)) return answer(true)
+      this.host
+        .approve({ id: toolCall.toolCallId ?? "", name: toolCall.name ?? "", args })
+        .then(answer, () => answer(false))
       return
     }
 
@@ -397,6 +429,12 @@ export class AgyAcpClient {
       if (usage) {
         this.onUpdate?.({ type: "usage", usage })
       }
+      return
+    }
+
+    if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
+      const native = parseNativeToolUpdate(update as Record<string, unknown>)
+      if (native) this.onUpdate?.({ type: "native-tool", update: native })
       return
     }
 

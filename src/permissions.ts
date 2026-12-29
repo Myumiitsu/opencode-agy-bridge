@@ -106,11 +106,15 @@ export function questionsFor(
     }
     case "search_web":
       return [{ action: "websearch", resources: [String(args.query ?? "*")], save: ["*"] }]
+    case "invoke_subagent":
+    case "swarm":
+    case "run_workflow":
+      return [{ action: "subagent", resources: ["*"], save: ["*"] }]
     case "call_mcp_tool":
       return [{ action: `${args.ServerName}_${args.ToolName}`, resources: ["*"], save: ["*"] }]
     default:
-      // MCP servers from the project's own `agy` settings. The rest (subagents, plans, task control)
-      // touches nothing by itself: the tools a subagent uses are checked one by one.
+      // MCP servers from the project's own `agy` settings. The rest (plans, task control)
+      // touches nothing by itself. The tools a subagent uses are checked one by one.
       return name.startsWith("mcp_") ? [{ action: name.slice(4), resources: ["*"], save: ["*"] }] : []
   }
 }
@@ -171,7 +175,11 @@ function toRefusal(error: unknown): Verdict {
   const tag = (error as { _tag?: unknown } | undefined)?._tag
   const message = error instanceof Error ? error.message : ""
   if (tag === "Tool.Error" || tag === "ToolError") {
-    return { decision: "deny", reason: `${message || "Not allowed by OpenCode's permission rules."} Do not try to get around this.` }
+    const isRule = !message || message.startsWith("Permission denied")
+    return {
+      decision: "deny",
+      reason: isRule ? `${message || "Permission denied"}. OpenCode's rules forbid this; do not try another way.` : message,
+    }
   }
   return { decision: "deny", reason: "The user declined this tool call.", stop: true }
 }

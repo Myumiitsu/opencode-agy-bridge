@@ -242,8 +242,8 @@ test("refusals tell a rule from a user who declined", async () => {
   })
   const check: ToolCheck = { sessionID: "s", callId: "c", name: "run_command", args: { CommandLine: "ls" }, signal: new AbortController().signal }
   const verdict = (error: unknown) => createAuthorizer(context(error) as never)(check)
-  const rule = await verdict(Object.assign(new Error("Denied by rule."), { _tag: "Tool.Error" }))
-  assert.ok(rule.decision === "deny" && !rule.stop && rule.reason.startsWith("Denied by rule."))
+  const rule = await verdict(Object.assign(new Error("Permission denied: read"), { _tag: "Tool.Error" }))
+  assert.ok(rule.decision === "deny" && !rule.stop && rule.reason.includes("do not try another way"))
   const declined = await verdict(new Error("rejected"))
   assert.ok(declined.decision === "deny" && declined.stop)
 })

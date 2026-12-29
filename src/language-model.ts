@@ -161,7 +161,8 @@ export class AgyLanguageModel implements LanguageModelV3 {
               type: "tool-result",
               toolCallId: event.toolCallId,
               toolName: event.toolName,
-              result: event.output,
+              // OpenCode reads plain text as the error, and needs the type to show other output as text.
+              result: event.isError ? event.output : { type: "text", value: event.output },
               isError: event.isError,
             })
             return

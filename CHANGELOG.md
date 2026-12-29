@@ -2,6 +2,13 @@
 
 ## 0.2.0 (unreleased)
 
+### Changed
+- `agy` now uses its own file, command and web search tools instead of having them refused. OpenCode displays them and applies its permission rules to each call.
+- OpenCode's system prompt is no longer sent to `agy`. Personal instruction files and agent prompts are passed as `agy` rules.
+- The plugin identifies itself to `agy` by name and version.
+- `sandbox` and `disableTelemetry` now default to `false`.
+- A message sent while `agy` is working is delivered after its current tool finishes.
+
 ### Fixed
 - A first run with no cached model list now waits for `agy models`, so one-shot commands find the models.
 - A prompt sent right after stopping a response reuses the `agy` session instead of replaying the history.

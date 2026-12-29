@@ -3,6 +3,7 @@
 ## 0.2.0 (unreleased)
 
 ### Changed
+- Re-checked live on OpenCode 2.7.0 (files, shell, approvals, deny rules, plan agent, stop and continue, restart resume, subagents, skills, `execute`, image, `/goal`). Audio attachments were not re-checked.
 - `agy` now uses its own file, command and web search tools instead of having them refused. OpenCode displays them and applies its permission rules to each call.
 - OpenCode's system prompt is no longer sent to `agy`. Personal instruction files and agent prompts are passed as `agy` rules.
 - The plugin identifies itself to `agy` by name and version.

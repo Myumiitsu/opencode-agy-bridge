@@ -1,4 +1,5 @@
 import { Model, Provider, type Plugin } from "@opencode/plugin"
+import { acceptsAudio } from "./audio.ts"
 import { CATALOG_KEY, PROVIDER_ID, PROVIDER_NAME, PROVIDER_PACKAGE } from "./constants.ts"
 import { mergeCatalogModels, type AgyStatus, type CatalogData, type CatalogModel } from "./agy/catalog.ts"
 import type { AgySessionManager } from "./agy/sessions.ts"
@@ -28,9 +29,11 @@ function toOpenCodeModel(model: CatalogModel): Model.Info {
     name: model.name,
     family: familyPrefix ? Model.Family.make(model.id) : undefined,
     limit: { context: model.contextWindow ?? 1_048_576, output: 65_536 },
-    // No "audio": OpenCode 2.6.6 strips audio attachments for `aisdk:` providers before the
-    // plugin sees them, even when the model advertises it.
-    capabilities: { tools: true, input: ["text", "image", "pdf"], output: ["text"] },
+    capabilities: {
+      tools: true,
+      input: acceptsAudio(model.id) ? ["text", "image", "audio", "pdf"] : ["text", "image", "pdf"],
+      output: ["text"],
+    },
     variants: model.efforts.map((effort) => ({
       id: Model.VariantID.make(effort),
       settings: { effort },

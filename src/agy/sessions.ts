@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs"
+import { restoreAudioType } from "../audio.ts"
 import type { LanguageModelV3FunctionTool, LanguageModelV3Prompt, LanguageModelV3ToolResultPart } from "@ai-sdk/provider"
 import type { AgyPluginOptions, EffortLevel } from "../constants.ts"
 import { AgyAcpClient, type AcpContentBlock, type AcpPromptResult, type AcpUsage } from "./acp-client.ts"
@@ -868,7 +869,7 @@ function renderUserBlocks(
       continue
     }
     if (part.type === "file") {
-      const mediaType = part.mediaType || "application/octet-stream"
+      const mediaType = restoreAudioType(part.mediaType || "application/octet-stream")
       const base64 = extractBase64Data(part.data)
       if (!base64) {
         const label = part.filename ? `${part.filename} (${mediaType})` : mediaType

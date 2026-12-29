@@ -5,6 +5,7 @@ import {
   REQUEST_KIND_HEADER,
   SESSION_ID_HEADER,
 } from "./constants.ts"
+import { acceptsAudio, disguiseAudioParts } from "./audio.ts"
 import type { AgySessionManager } from "./agy/sessions.ts"
 import { AgyLanguageModel } from "./language-model.ts"
 
@@ -30,6 +31,16 @@ export async function registerAISDK(ctx: Plugin.Context, sessions: AgySessionMan
     },
     { providerID: PROVIDER_ID },
   )
+
+  for (const name of ["context", "compaction", "generate"] as const) {
+    await ctx.session.hook(
+      name,
+      (event) => {
+        if (acceptsAudio(event.model.id)) disguiseAudioParts(event.messages)
+      },
+      { providerID: PROVIDER_ID },
+    )
+  }
 
   // Avoid blindly replaying an entire agentic CLI turn on permanent auth/quota errors.
   await ctx.session.hook(

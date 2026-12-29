@@ -55,7 +55,7 @@ A symlink or copy at `~/.config/opencode/plugins/opencode-agy-bridge` works too,
 opencode plugin add github:Myumiitsu/opencode-agy-bridge
 ```
 
-This adds the entry to your global configuration and downloads the plugin on first use, which can take some seconds before **AGY Bridge** appears. It needs OpenCode's background service (the default for Desktop and the TUI): one-shot `--standalone` commands exit before the plugin loads and report `Integration not found`. Use Option A for scripts and CI. Update with `opencode plugin update`; remove with `opencode plugin remove github:Myumiitsu/opencode-agy-bridge`.
+This adds the entry to your global configuration and downloads the plugin on first use, which can take some seconds before **AGY Bridge** appears. It needs OpenCode's background service (the default for Desktop and the TUI): one-shot `--standalone` commands exit before the plugin loads and report `Integration not found`. Use Option A for scripts and CI. Update with `opencode plugin update`; remove with `opencode plugin remove github:Myumiitsu/opencode-agy-bridge`, then `opencode service restart`.
 
 ## Connect and use
 
@@ -70,7 +70,7 @@ opencode models | grep agy-bridge
 opencode run -m agy-bridge/<model-id> "Reply with exactly: hello"
 ```
 
-To stop using it, run `opencode auth logout` and remove the plugin entry.
+To stop using it, run `opencode auth logout agy-bridge` in a terminal and pick the account (in a script, add the account label shown by `opencode auth list`). Then remove the plugin entry and run `opencode service restart`, or the models stay listed until the next restart.
 
 ### Optional plugin configuration
 
@@ -122,16 +122,16 @@ OPENCODE_AGY_TEST_RUNTIME="/path/to/opencode-cli" node --test test/tool-bridge.t
 
 ## Troubleshooting
 
-To see why the plugin has no models, run a command with a private server and logs, and look for `[opencode-agy-bridge]`:
+To see why the plugin has no models, run a command with a private server and logs. A signed-out or missing `agy` prints a `[opencode-agy-bridge]` line with the reason. No output usually means AGY Bridge is not connected (step 2 above). This applies to a local install (Option A).
 
 ```bash
-opencode run --standalone --print-logs -m agy-bridge/<model-id> "hi" 2>&1 | grep -i agy
+opencode run --standalone --print-logs -m agy-bridge/<model-id> "hi" 2>&1 | grep -F '[opencode-agy-bridge]'
 ```
 
 | Symptom | Cause and fix |
 | --- | --- |
 | `Antigravity CLI (agy) is not signed in` or `Authentication required` | Run `agy login`, then send the message again. |
-| `agy was not found` | Install `agy`, or set `agyPath`. Desktop apps may not inherit your shell's `PATH`. |
+| `Antigravity CLI (agy) was not found` | Install `agy`, or set `agyPath`. Desktop apps may not inherit your shell's `PATH`. |
 | `Model unavailable: agy-bridge/...`, or no AGY Bridge models | Connect AGY Bridge (step 2 above), check `agy models` works in a terminal, then connect it again or restart OpenCode. |
 | `Integration not found: agy-bridge` | The plugin did not load. Check the `plugins` entry. For a GitHub install, see Option B. |
 | `agy acp did not start within 60 seconds` | `agy` is stuck. Run `agy models` in a terminal to check it. |

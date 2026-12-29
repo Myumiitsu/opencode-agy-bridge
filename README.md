@@ -29,10 +29,26 @@ opencode plugin add github:Myumiitsu/opencode-agy-bridge
 5. **Token usage & context meter**: `agy` reports usage as a running total for the whole turn. The bridge converts it to per-step usage so OpenCode's context meter shows actual occupancy. Steps that get no usage event of their own repeat the last measured context size as cached input, so OpenCode's session token totals can read high.
 6. **Context stays in step with OpenCode**: `agy` keeps its own copy of the conversation. When OpenCode compresses or prunes at least 40,000 characters (roughly 10K tokens) and that is a fifth or more of the history, the bridge replaces the `agy` worker and seeds it with the shorter history, even mid-task. Older tool results are trimmed to 8,000 characters in that replay, and total initial replay size is capped to 60,000 bytes (omitting the oldest messages first) so `agy`'s 64 KiB per-request limit never truncates the latest user message.
 7. **Large tool results**: `agy` hides MCP results over about 10,000 characters and returns only a private file path. The bridge instead sends the beginning and end of any result over 9,500 bytes, plus the path of a full temporary copy that OpenCode's `read` and `grep` can open. Copies are deleted when the worker closes.
+8. **Stopping and recovery**: stopping a response cancels the `agy` turn and keeps the process and its cache for your next message, including when you stop while a tool is running. If `agy` crashes, the next message starts a new process.
+9. **Resuming conversations**: after an OpenCode restart, a crash or an idle timeout, the plugin reopens the conversation `agy` saved (ACP `session/resume`) and sends only what `agy` missed, so long conversations keep their full context and cache. OpenCode's plugin storage holds the `agy` session ID, sizes and hashes for this, not message text. If you reverted messages, the history was heavily compressed, or `agy` cannot open the conversation, it starts a new `agy` session and replays the history within the limits in item 6.
 
-8. **Stopping and recovery**: stopping a response cancels the `agy` turn and keeps the process and its cache for your next message, including when you stop while a tool is running. If `agy` crashes, the next message starts a new process and replays the conversation.
+## Google's terms and your account
 
-> **Terms of Service note:** This plugin only invokes your own locally installed and authenticated `agy` CLI via its official `agy models` and `agy acp` commands. It never extracts, scrapes, or stores OAuth tokens or calls private endpoints directly.
+> **Warning:** This project is not affiliated with or approved by Google. Google can suspend Antigravity access for uses it does not allow, and it does not pre-approve third-party tools. Read the [Antigravity terms](https://antigravity.google/terms) (section 6) and decide for yourself before using this plugin.
+
+What the plugin does to stay within them (terms as read on 2026-12-29):
+
+- It runs your own unmodified `agy`, only through the documented `agy models` and `agy acp` commands.
+- `agy` does its own sign-in. The plugin never reads, copies or stores your login tokens, and never calls Google's servers itself.
+- `agy` keeps its own system prompt and runs the agent loop. OpenCode's instructions are sent openly in the prompt, and its tools are offered through MCP.
+- One user, one account: there is no account switching, pooling or quota workaround, and failed requests are not retried automatically.
+
+The terms allow wrapping unmodified Antigravity with a third-party interface over the Agent Client Protocol and adding MCP servers. They forbid using it as "a raw model proxy for an external agent loop". What remains uncertain:
+
+- The plugin declines `agy`'s built-in tools so that OpenCode's permissions apply to every action. On 2026-11-23 a collaborator on Google's `agy` repository said a [similar design](https://github.com/google-antigravity/antigravity-cli/issues/1701) was not allowed on personal accounts. The current terms are worded more permissively, but Google has not said whether that answer still stands.
+- A user of a [different OpenCode plugin](https://discuss.ai.google.dev/t/210892) reported a suspension in December 2026. The cause was not confirmed.
+- Long unattended runs may be judged differently from sessions you supervise.
+- Telemetry is off by default (`disableTelemetry`). The terms require it to be on for certain third-party models, such as Anthropic Fable 5; set the option to `false` before using one.
 
 ## Prerequisites
 
@@ -151,7 +167,7 @@ opencode run --standalone --print-logs -m agy-bridge/<model-id> "hi" 2>&1 | grep
 | `Model unavailable: agy-bridge/...`, or no AGY Bridge models | Check that `agy models` works in a terminal, then run `opencode auth login agy-bridge` or restart OpenCode. |
 | `Integration not found: agy-bridge` | The plugin did not load. Check the `plugins` entry. For a GitHub install, see Option B. |
 | `agy acp did not start within 60 seconds` | `agy` is stuck. Run `agy models` in a terminal to check it. |
-| `agy acp exited unexpectedly` | The message ends with `agy`'s last error output. Send the message again; a new process is started with the conversation replayed. |
+| `agy acp exited unexpectedly` | The message ends with `agy`'s last error output. Send the message again; a new process continues the conversation. |
 | `No directory or command named ".../bin/opencode-mcp-bridge.mjs"` | An old plugin version under stock OpenCode. Update and restart OpenCode. |
 
 Errors are not retried automatically, so that a permission or quota error does not replay a whole tool-using turn.
@@ -166,7 +182,7 @@ Errors are not retried automatically, so that a permission or quota error does n
 
 ## Credits
 
-Created by **Myumiitsu** with AI-assisted development (Gemini 4 Neon via Antigravity / OpenCode; stock-runtime MCP bridge fix and context-growth fixes by Claude Opus 5.6, Anthropic; typecheck fix by Claude Haiku 5.5, Anthropic; live verification, audio and tool-returned media support, orchestrator listing, CI, failure-path fixes and tests, and setup and troubleshooting docs, and the installer by Claude Sonnet 5.6, Anthropic).
+Created by **Myumiitsu** with AI-assisted development (Gemini 4 Neon via Antigravity / OpenCode; stock-runtime MCP bridge fix and context-growth fixes, session resuming and terms review by Claude Opus 5.6, Anthropic; typecheck fix by Claude Haiku 5.5, Anthropic; live verification, audio and tool-returned media support, orchestrator listing, CI, failure-path fixes and tests, and setup and troubleshooting docs, and the installer by Claude Sonnet 5.6, Anthropic).
 
 ## License
 

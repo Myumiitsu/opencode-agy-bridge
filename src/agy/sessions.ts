@@ -5,6 +5,7 @@ import type { AgyPluginOptions, EffortLevel } from "../constants.ts"
 import { AgyAcpClient, type AcpContentBlock, type AcpPromptResult, type AcpUsage } from "./acp-client.ts"
 import { resolveAgyBinary } from "./binary.ts"
 import { resolveAgyModelId, type CatalogModel } from "./catalog.ts"
+import { historyAnchor, messagesSince, ResumeStore, type ResumeStorage } from "./resume.ts"
 import {
   computeToolCatalogSignature,
   formatToolCatalogChanges,
@@ -59,6 +60,10 @@ interface WorkerEntry {
   lastHistoryChars: number
   /** History OpenCode has since pruned or compressed, but which `agy` still holds. */
   staleHistoryChars: number
+  /** Set on a worker that reopened a saved conversation: the messages `agy` has not seen yet. */
+  unseen: LanguageModelV3Prompt | undefined
+  /** Saves how far `agy` has got, called when a step completes. */
+  saveProgress: ((finished: boolean) => void) | undefined
 }
 
 const DEFAULT_IDLE_MS = 10 * 60_000
@@ -93,10 +98,12 @@ export class AgySessionManager {
 
   private readonly cwd: string
   private readonly options: AgyPluginOptions
+  private readonly resumeStore: ResumeStore
 
-  constructor(cwd: string, options: AgyPluginOptions) {
+  constructor(cwd: string, options: AgyPluginOptions, storage?: ResumeStorage) {
     this.cwd = cwd
     this.options = options
+    this.resumeStore = new ResumeStore(storage)
   }
 
   setCatalog(models: readonly CatalogModel[], binaryPath?: string): void {
@@ -127,7 +134,7 @@ export class AgySessionManager {
     }
 
     if (!worker) {
-      worker = await this.createWorker(request.sessionID, binary, request.tools)
+      worker = await this.openWorker(request.sessionID, binary, request)
     }
 
     const toolResults = extractTrailingToolResults(request.prompt)
@@ -150,15 +157,17 @@ export class AgySessionManager {
       shouldRebuildForStaleHistory(staleChars, historyChars) ||
       unfinished ||
       // Tool results with no paused call to receive them would otherwise be lost.
-      (worker.initializedWithPrompt && !canResume && toolResults.length > 0)
+      (worker.initializedWithPrompt && !worker.unseen && !canResume && toolResults.length > 0)
 
     if (needsRebuild) {
       await this.retire(request.sessionID)
-      worker = await this.createWorker(request.sessionID, binary, request.tools)
+      if (shouldRebuildForStaleHistory(staleChars, historyChars)) this.resumeStore.forget(request.sessionID)
+      worker = await this.openWorker(request.sessionID, binary, request)
     } else {
       worker.staleHistoryChars = staleChars
     }
     worker.lastHistoryChars = historyChars
+    this.trackProgress(request.sessionID, worker, request)
 
     this.clearIdleTimer(worker)
     worker.bridge.setTools(request.tools)
@@ -173,8 +182,9 @@ export class AgySessionManager {
         mediaPrompt = formatToolMediaPrompt(toolResults, media, (text) => worker!.bridge.fit(text))
       } else {
         await this.retire(request.sessionID)
-        worker = await this.createWorker(request.sessionID, binary, request.tools)
+        worker = await this.openWorker(request.sessionID, binary, request)
         worker.lastHistoryChars = historyChars
+        this.trackProgress(request.sessionID, worker, request)
       }
     } else if (canResume && !needsRebuild) {
       await this.runStep(worker, request.emit, request.signal, () => {
@@ -191,9 +201,13 @@ export class AgySessionManager {
     await worker.client.ensureModel(agyModelId, effort)
     const toolSig = computeToolCatalogSignature(request.tools)
     const toolsChanged = worker.initializedWithPrompt && toolSig !== worker.lastToolCatalogSignature
+    const unseen = worker.unseen
+    worker.unseen = undefined
     const promptBlocks =
       mediaPrompt ??
-      formatPromptForAgy(request.prompt, worker.initializedWithPrompt, request.tools, toolsChanged, worker.lastTools)
+      (unseen
+        ? formatResumedPrompt(unseen, toolsChanged ? request.tools : [])
+        : formatPromptForAgy(request.prompt, worker.initializedWithPrompt, request.tools, toolsChanged, worker.lastTools))
     // A media prompt carries no tool notice, so leave the signature for the next regular prompt.
     if (!mediaPrompt) {
       worker.initializedWithPrompt = true
@@ -217,6 +231,7 @@ export class AgySessionManager {
           if (step && !step.settled) {
             step.settled = true
             worker!.activeStep = undefined
+            if (result.stopReason !== "cancelled") worker!.saveProgress?.(true)
             const reason = result.stopReason === "max_tokens" ? "length" : "stop"
             const measured = accumulateStepUsage(step.latestUsage, finalDelta)
             step.emit({ type: "finish", reason, usage: stepUsageOrCarried(measured, worker!.lastContextUsed) })
@@ -307,12 +322,60 @@ export class AgySessionManager {
   async disposeAll(): Promise<void> {
     const ids = [...this.workers.keys()]
     await Promise.allSettled(ids.map((id) => this.retire(id)))
+    await this.resumeStore.flush()
+  }
+
+  /** The OpenCode session was deleted. */
+  async forget(sessionID: string): Promise<void> {
+    await this.retire(sessionID)
+    this.resumeStore.forget(sessionID)
+  }
+
+  /** Starts a worker, reopening the conversation `agy` saved earlier when it still matches the history. */
+  private async openWorker(sessionID: string, binaryPath: string, request: SessionRunRequest): Promise<WorkerEntry> {
+    const record = await this.resumeStore.load(sessionID)
+    if (!record) return this.createWorker(sessionID, binaryPath, request.tools)
+
+    const historyChars = estimateHistoryChars(request.prompt)
+    const staleChars = nextStaleHistoryChars(record.staleHistoryChars, record.historyChars, historyChars)
+    const unseen = shouldRebuildForStaleHistory(staleChars, historyChars)
+      ? undefined
+      : messagesSince(request.prompt, record)
+    // Until the next step completes, a failure must not lead back to this record.
+    this.resumeStore.forget(sessionID)
+    if (!unseen) return this.createWorker(sessionID, binaryPath, request.tools)
+
+    const worker = await this.createWorker(sessionID, binaryPath, request.tools, record.agySessionId)
+    if (worker.client.resumed) {
+      worker.unseen = unseen
+      worker.initializedWithPrompt = true
+      worker.lastToolCatalogSignature = record.toolSignature
+      worker.lastHistoryChars = historyChars
+      worker.staleHistoryChars = staleChars
+    }
+    return worker
+  }
+
+  private trackProgress(sessionID: string, worker: WorkerEntry, request: SessionRunRequest): void {
+    worker.saveProgress = (finished) => {
+      const agySessionId = worker.client.agySessionId
+      if (!agySessionId || this.workers.get(sessionID) !== worker) return
+      this.resumeStore.save(sessionID, {
+        agySessionId,
+        anchor: historyAnchor(request.prompt),
+        finished,
+        historyChars: worker.lastHistoryChars,
+        staleHistoryChars: worker.staleHistoryChars,
+        toolSignature: worker.lastToolCatalogSignature,
+      })
+    }
   }
 
   private async createWorker(
     sessionID: string,
     binaryPath: string,
     tools: readonly LanguageModelV3FunctionTool[],
+    resumeSessionId?: string,
   ): Promise<WorkerEntry> {
     const bridge = new OpenCodeToolBridge()
     bridge.setTools(tools)
@@ -335,6 +398,8 @@ export class AgySessionManager {
       lastTools: [],
       lastHistoryChars: 0,
       staleHistoryChars: 0,
+      unseen: undefined,
+      saveProgress: undefined,
     }
 
     client.setUpdateHandler((event) => {
@@ -369,7 +434,7 @@ export class AgySessionManager {
     })
 
     try {
-      await client.start([bridge.mcpServerConfig()])
+      await client.start([bridge.mcpServerConfig()], resumeSessionId)
     } catch (error) {
       await Promise.allSettled([client.stop(), bridge.close()])
       throw error
@@ -386,6 +451,7 @@ export class AgySessionManager {
     const batch = worker.queuedToolCalls.splice(0, worker.queuedToolCalls.length)
     step.settled = true
     worker.activeStep = undefined
+    worker.saveProgress?.(false)
     for (const call of batch) {
       step.emit({
         type: "tool-call",
@@ -769,6 +835,33 @@ export function formatPromptForAgy(
     return coalesceTextBlocks(blocks)
   }
 
+  blocks.push(...renderReplay(
+    prompt,
+    "Record of the conversation so far, including tools already run.",
+    textBlocksByteLength(blocks),
+  ))
+  return coalesceTextBlocks(blocks)
+}
+
+/** The first prompt after reopening a saved conversation: only what `agy` missed since. */
+function formatResumedPrompt(
+  unseen: LanguageModelV3Prompt,
+  changedTools: readonly LanguageModelV3FunctionTool[],
+): AcpContentBlock[] {
+  const notice = changedTools.length > 0 ? formatPromptForAgy([], true, changedTools, true) : []
+  return coalesceTextBlocks([
+    ...notice,
+    ...renderReplay(
+      unseen,
+      "What happened since your last reply, including tools already run. You may remember parts of it.",
+      textBlocksByteLength(notice),
+    ),
+  ])
+}
+
+/** Earlier turns as a record, followed by the newest user message. */
+function renderReplay(prompt: LanguageModelV3Prompt, intro: string, usedBytes: number): AcpContentBlock[] {
+  const blocks: AcpContentBlock[] = []
   // First turn in this ACP worker: replay earlier turns when resuming, switching or rebuilding mid-session.
   const nonSystem = prompt.filter((msg) => msg.role !== "system")
   const last = nonSystem[nonSystem.length - 1]
@@ -787,10 +880,10 @@ export function formatPromptForAgy(
 
   if (history.length > 0) {
     const historyOpen =
-      "<opencode_history>\nRecord of the conversation so far, including tools already run. Make new tool calls through MCP, never by writing them in this format."
+      `<opencode_history>\n${intro} Make new tool calls through MCP, never by writing them in this format.`
     const historyClose = "</opencode_history>"
     const overheadBytes =
-      textBlocksByteLength(blocks) +
+      usedBytes +
       textBlocksByteLength(suffixBlocks) +
       Buffer.byteLength(historyOpen) +
       Buffer.byteLength(historyClose) +
@@ -805,7 +898,7 @@ export function formatPromptForAgy(
   }
   blocks.push(...suffixBlocks)
 
-  return coalesceTextBlocks(blocks)
+  return blocks
 }
 
 function textBlocksByteLength(blocks: readonly AcpContentBlock[]): number {

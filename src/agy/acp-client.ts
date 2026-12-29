@@ -72,6 +72,7 @@ export class AgyAcpClient {
   private nextId = 1
   private pending = new Map<number, PendingRpc>()
   private sessionId: string | undefined
+  private resumedSession = false
   private currentModelKey: string | undefined
   private onUpdate: ((event: AcpUpdateEvent) => void) | undefined
   private stderrTail = ""
@@ -91,11 +92,21 @@ export class AgyAcpClient {
     return !this.closed && this.child !== undefined && !hasExited(this.child)
   }
 
+  /** The ID under which `agy` saves this conversation. */
+  get agySessionId(): string | undefined {
+    return this.sessionId
+  }
+
+  /** Whether `agy` reopened the requested conversation instead of starting an empty one. */
+  get resumed(): boolean {
+    return this.resumedSession
+  }
+
   setUpdateHandler(handler: ((event: AcpUpdateEvent) => void) | undefined): void {
     this.onUpdate = handler
   }
 
-  async start(mcpServers: readonly AcpMcpServerConfig[]): Promise<void> {
+  async start(mcpServers: readonly AcpMcpServerConfig[], resumeSessionId?: string): Promise<void> {
     if (this.child) return
     const args = ["acp"]
     if (this.options.sandbox !== false) args.push("--sandbox")
@@ -147,19 +158,33 @@ export class AgyAcpClient {
       timer = setTimeout(() => reject(new Error(`agy acp did not start within ${limit / 1000} seconds`)), limit)
     })
     try {
-      await Promise.race([this.handshake(mcpServers), timeout])
+      await Promise.race([this.handshake(mcpServers, resumeSessionId), timeout])
     } finally {
       clearTimeout(timer)
     }
   }
 
-  private async handshake(mcpServers: readonly AcpMcpServerConfig[]): Promise<void> {
+  private async handshake(mcpServers: readonly AcpMcpServerConfig[], resumeSessionId?: string): Promise<void> {
     const init = (await this.rpc("initialize", {
       protocolVersion: 1,
       clientCapabilities: {},
-    })) as { protocolVersion?: number }
+    })) as {
+      protocolVersion?: number
+      agentCapabilities?: { sessionCapabilities?: { resume?: unknown } }
+    }
     if (init?.protocolVersion !== 1) {
       throw new Error(`Unsupported agy ACP protocolVersion: ${String(init?.protocolVersion)}`)
+    }
+
+    if (resumeSessionId && init.agentCapabilities?.sessionCapabilities?.resume) {
+      try {
+        await this.rpc("session/resume", { sessionId: resumeSessionId, cwd: this.cwd, mcpServers })
+        this.sessionId = resumeSessionId
+        this.resumedSession = true
+        return
+      } catch {
+        // The saved conversation is gone or unreadable; start a new one.
+      }
     }
 
     const created = (await this.rpc("session/new", {

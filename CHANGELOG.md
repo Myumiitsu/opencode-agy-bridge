@@ -11,6 +11,8 @@
 - A signed-out `agy` now says to run `agy login`, and a missing one is explained in the log.
 
 ### Added
+- Conversations continue in the same `agy` session after a restart, crash or idle timeout, instead of replaying at most 60 KB.
+- README section on Google's terms and account risk.
 - `install.sh`, a one-line installer.
 - No `/connect` step: models are listed whenever `agy` is signed in.
 - Much smaller install from GitHub (peer dependencies are optional; OpenCode provides them).

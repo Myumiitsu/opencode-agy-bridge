@@ -10,7 +10,7 @@ export default Plugin.define({
   id: PLUGIN_ID,
   setup: async (ctx) => {
     const options = readPluginOptions(ctx.options as Record<string, unknown> | undefined)
-    const sessions = new AgySessionManager(ctx.location.directory, options)
+    const sessions = new AgySessionManager(ctx.location.directory, options, ctx.storage)
 
     const provider = await registerProvider(ctx, sessions)
     const integration = await registerIntegration(ctx)
@@ -61,7 +61,7 @@ export default Plugin.define({
             continue
           }
           if (event.type === "session.deleted") {
-            void sessions.retire(event.data.sessionID)
+            void sessions.forget(event.data.sessionID)
             continue
           }
           if (event.type === "session.execution.interrupted") {

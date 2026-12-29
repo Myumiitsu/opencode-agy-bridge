@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Stand-in for `agy acp`: each prompt either calls the `read` tool and waits, or answers.
-// "please hang" waits for a cancel and "please crash" exits. FAKE_AGY_START fails the startup.
+// "please hang" waits for a cancel and "please crash" exits. FAKE_AGY_START fails the startup
+// and FAKE_AGY_RESUME=fail makes saved sessions unreadable.
 import { appendFileSync } from "node:fs"
 import readline from "node:readline"
 
@@ -11,10 +12,16 @@ let turn
 
 readline.createInterface({ input: process.stdin }).on("line", async (line) => {
   const { id, method, params } = JSON.parse(line)
-  if (method === "initialize") return send({ id, result: { protocolVersion: 1 } })
-  if (method === "session/new") {
+  if (method === "initialize") {
+    return send({ id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } } } })
+  }
+  if (method === "session/new" || method === "session/resume") {
     bridge = Object.fromEntries((params.mcpServers[0]?.env ?? []).map(({ name, value }) => [name, value]))
-    log({ method: "session/new" })
+    log({ method })
+    if (method === "session/resume") {
+      if (process.env.FAKE_AGY_RESUME !== "fail") return send({ id, result: { sessionId: params.sessionId } })
+      return send({ id, error: { code: -32603, message: "Failed to read session" } })
+    }
     if (process.env.FAKE_AGY_START === "signed-out") {
       return send({ id, error: { code: -32000, message: "Authentication required" } })
     }

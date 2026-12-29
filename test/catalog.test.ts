@@ -71,3 +71,9 @@ test("sanitizeErrorMessage redacts URLs and emails", () => {
   const cleaned = sanitizeErrorMessage("Failed for user@example.com at https://secret.example.com/auth?code=123")
   assert.equal(cleaned, "Failed for [redacted-email] at [redacted-url]")
 })
+
+test("models without an effort suffix are listed and keep their exact ID", () => {
+  const models = parseAgyModelsOutput("gemini-pro-orchestrator\tOrchestrator (Carbon)\nunsupported-model\tNo\n")
+  assert.deepEqual(models.map((m) => [m.id, m.name, m.efforts]), [["gemini-pro-orchestrator", "Orchestrator (Carbon)", []]])
+  assert.equal(resolveAgyModelId("gemini-pro-orchestrator", "high", models).agyModelId, "gemini-pro-orchestrator")
+})

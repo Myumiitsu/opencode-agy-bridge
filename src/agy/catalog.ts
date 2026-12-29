@@ -34,6 +34,8 @@ export type AgyStatus =
   | { readonly type: "ready"; readonly binaryPath: string; readonly models: readonly CatalogModel[] }
 
 const MODEL_KEY_RE = /^((?:gemini|claude)-[a-z0-9]+(?:-[a-z0-9]+)*)-(low|medium|high|xhigh|max)$/
+/** Models such as the orchestrators have no effort suffix. */
+const PLAIN_MODEL_KEY_RE = /^(?:gemini|claude)-[a-z0-9]+(?:-[a-z0-9]+)*$/
 const LABEL_EFFORT_RE = /^(.+?)\s*\(([A-Za-z]+)\)$/
 
 const GEMINI_SHORT_LABELS: Readonly<Record<string, string>> = {
@@ -80,6 +82,8 @@ export function parseAgyModelsOutput(output: string): CatalogModel[] {
     }
   >()
 
+  const plain: CatalogModel[] = []
+
   for (const rawLine of output.split(/\r?\n/)) {
     const line = rawLine.trim()
     if (!line) continue
@@ -89,7 +93,12 @@ export function parseAgyModelsOutput(output: string): CatalogModel[] {
     if (!key || key.length > 96) continue
 
     const match = MODEL_KEY_RE.exec(key)
-    if (!match) continue
+    if (!match) {
+      if (PLAIN_MODEL_KEY_RE.test(key)) {
+        plain.push({ id: key, name: label || key, efforts: [], defaultEffort: "medium", agyModelIds: { medium: key } })
+      }
+      continue
+    }
     const family = match[1]!
     const effort = match[2]! as EffortLevel
 
@@ -123,7 +132,7 @@ export function parseAgyModelsOutput(output: string): CatalogModel[] {
       agyModelIds: entry.agyModelIds,
     })
   }
-  return models
+  return [...models, ...plain.filter((model) => !grouped.has(model.id))]
 }
 
 /**

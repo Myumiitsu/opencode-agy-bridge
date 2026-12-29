@@ -38,9 +38,9 @@ function toOpenCodeModel(model: CatalogModel): Model.Info {
       id: Model.VariantID.make(effort),
       settings: { effort },
     })),
-    experimental: {
-      defaultVariant: Model.VariantID.make(model.defaultEffort),
-    },
+    ...(model.efforts.length > 0 && {
+      experimental: { defaultVariant: Model.VariantID.make(model.defaultEffort) },
+    }),
     cost: [],
     status: model.hidden ? "deprecated" : "active",
   }

@@ -62,6 +62,9 @@ interface WorkerEntry {
 }
 
 const DEFAULT_IDLE_MS = 10 * 60_000
+const INTERRUPT_TIMEOUT_MS = 10_000
+/** First text of the user message OpenCode adds after tool results that returned images or PDFs. */
+const TOOL_MEDIA_MARKER = "Attached media from tool result:"
 const TOOL_BATCH_WINDOW_MS = 15
 
 /** Ignore small shrinkage, such as reminders that plugins add to one request and drop from the next. */
@@ -153,7 +156,19 @@ export class AgySessionManager {
     worker.bridge.setTools(request.tools)
 
     // Case 1: Resuming an in-flight ACP turn with new OpenCode tool-results.
-    if (canResume && !needsRebuild) {
+    const media = extractToolMedia(request.prompt)
+    let mediaPrompt: AcpContentBlock[] | undefined
+    if (canResume && !needsRebuild && media) {
+      // `agy` hides large MCP results, so media cannot answer the paused call. Stop that turn and
+      // send the results and media as the next prompt of the same session, which keeps its cache.
+      if (await this.interrupt(worker)) {
+        mediaPrompt = formatToolMediaPrompt(toolResults, media, (text) => worker!.bridge.fit(text))
+      } else {
+        await this.retire(request.sessionID)
+        worker = await this.createWorker(request.sessionID, binary, request.tools)
+        worker.lastHistoryChars = historyChars
+      }
+    } else if (canResume && !needsRebuild) {
       await this.runStep(worker, request.emit, request.signal, () => {
         for (const result of toolResults) {
           worker!.bridge.resolveToolResult(result.toolCallId, result.text, result.isError)
@@ -168,16 +183,15 @@ export class AgySessionManager {
     await worker.client.ensureModel(agyModelId, effort)
     const toolSig = computeToolCatalogSignature(request.tools)
     const toolsChanged = worker.initializedWithPrompt && toolSig !== worker.lastToolCatalogSignature
-    const promptBlocks = formatPromptForAgy(
-      request.prompt,
-      worker.initializedWithPrompt,
-      request.tools,
-      toolsChanged,
-      worker.lastTools,
-    )
-    worker.initializedWithPrompt = true
-    worker.lastToolCatalogSignature = toolSig
-    worker.lastTools = request.tools
+    const promptBlocks =
+      mediaPrompt ??
+      formatPromptForAgy(request.prompt, worker.initializedWithPrompt, request.tools, toolsChanged, worker.lastTools)
+    // A media prompt carries no tool notice, so leave the signature for the next regular prompt.
+    if (!mediaPrompt) {
+      worker.initializedWithPrompt = true
+      worker.lastToolCatalogSignature = toolSig
+      worker.lastTools = request.tools
+    }
 
     await this.runStep(worker, request.emit, request.signal, () => {
       worker!.cumulativeTurnUsage = undefined
@@ -218,6 +232,33 @@ export class AgySessionManager {
         },
       )
     })
+  }
+
+  /** Cancels the in-flight turn but keeps the worker. Returns false if the worker is unusable. */
+  private async interrupt(worker: WorkerEntry): Promise<boolean> {
+    const turn = worker.inFlightTurn
+    // Cancel first so releasing paused tool calls cannot start another model request.
+    worker.client.cancel()
+    worker.bridge.cancelAll("Interrupted to deliver media. Finished results are in the next message; repeat any other call.")
+    this.clearToolBatchTimer(worker)
+
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const settled = await Promise.race([
+      Promise.resolve(turn).then(
+        () => true,
+        () => true,
+      ),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), INTERRUPT_TIMEOUT_MS)
+      }),
+    ])
+    clearTimeout(timer)
+
+    worker.queuedToolCalls.length = 0
+    worker.pendingStepUsage = undefined
+    // The settled turn scheduled an idle timeout.
+    this.clearIdleTimer(worker)
+    return settled && worker.client.isAlive
   }
 
   idle(sessionID: string): void {
@@ -457,7 +498,8 @@ export interface ExtractedToolResult {
 
 export function extractTrailingToolResults(prompt: LanguageModelV3Prompt): ExtractedToolResult[] {
   const results: ExtractedToolResult[] = []
-  for (let i = prompt.length - 1; i >= 0; i--) {
+  const end = extractToolMedia(prompt) ? prompt.length - 1 : prompt.length
+  for (let i = end - 1; i >= 0; i--) {
     const msg = prompt[i]!
     if (msg.role !== "tool") break
     const msgResults: ExtractedToolResult[] = []
@@ -468,6 +510,33 @@ export function extractTrailingToolResults(prompt: LanguageModelV3Prompt): Extra
     results.unshift(...msgResults)
   }
   return results
+}
+
+type UserContent = Extract<LanguageModelV3Prompt[number], { role: "user" }>["content"]
+
+/** The media OpenCode moved out of the newest tool results, if the request ends with it. */
+export function extractToolMedia(prompt: LanguageModelV3Prompt): UserContent | undefined {
+  const last = prompt[prompt.length - 1]
+  if (last?.role !== "user" || prompt[prompt.length - 2]?.role !== "tool") return undefined
+  const first = last.content[0]
+  return first?.type === "text" && first.text === TOOL_MEDIA_MARKER ? last.content : undefined
+}
+
+function formatToolMediaPrompt(
+  results: readonly ExtractedToolResult[],
+  media: UserContent,
+  fit: (text: string) => string,
+): AcpContentBlock[] {
+  const record = results.map(
+    (result) => `Tool ${result.isError ? "error" : "result"} (${result.toolCallId}):\n${fit(result.text)}`,
+  )
+  return coalesceTextBlocks([
+    {
+      type: "text",
+      text: `These tool calls completed. Continue the user's request without repeating them.\n\n${record.join("\n\n")}`,
+    },
+    ...renderUserBlocks(media),
+  ])
 }
 
 function renderToolOutput(output: LanguageModelV3ToolResultPart["output"]): { text: string; isError: boolean } {

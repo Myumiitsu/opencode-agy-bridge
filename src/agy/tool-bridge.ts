@@ -189,13 +189,18 @@ export class OpenCodeToolBridge {
     return this.pending.size > 0
   }
 
+  /** Shortens a large result to a preview that points to a full copy. */
+  fit(text: string): string {
+    return this.outputs.fit(text)
+  }
+
   resolveToolResult(toolCallId: string, text: string, isError = false): boolean {
     const call = this.pending.get(toolCallId)
     if (!call) return false
     this.pending.delete(toolCallId)
     call.resolve({
       isError,
-      content: [{ type: "text", text: this.outputs.fit(text) }],
+      content: [{ type: "text", text: this.fit(text) }],
     })
     return true
   }

@@ -7,9 +7,9 @@ No forked OpenCode core, no separate background daemon, and no custom tool wrapp
 ## How it works
 
 1. **Native `/connect` integration (`agy-bridge`)**: Appears as **AGY Bridge** in OpenCode's **Add Provider** flow (Desktop, Web, TUI, and Mobile) with live status reporting and **Try Again** retry if `agy` is missing or not signed in.
-2. **Dynamic model & effort discovery (`agy models`)**: Discovers your entitled models from your local `agy` CLI and groups them by model family with native OpenCode effort variants (`low`, `medium`, `high`, `xhigh`, `max`).
+2. **Dynamic model & effort discovery (`agy models`)**: Discovers your entitled models from your local `agy` CLI and groups them by model family with native OpenCode effort variants (`low`, `medium`, `high`, `xhigh`, `max`). Models without an effort suffix, such as the orchestrators, are listed without variants.
 3. **ACP `LanguageModelV3` bridge (`agy acp`)**: Streams turns through `agy`'s official Agent Client Protocol (`agy acp --sandbox`) while exposing OpenCode's tools (including all your MCP servers) through a per-session local MCP bridge with parallel tool-call batching and an inline compact `<opencode_tools>` parameter catalog (preventing lazy-MCP parameter-name guessing errors). Built-in `agy` tools are rejected so OpenCode remains the single authority for tool execution and permissions.
-4. **Multimodal attachments**: Forwards images, PDFs, and attached text/binary files from OpenCode directly as native ACP `image` and `resource` content blocks. **Audio attachments** work on Gemini models only (verified with a WAV speech clip on `gemini-4-neon` and `gemini-helium`, OpenCode 2.6.6). Claude models get OpenCode's "does not support audio input" message. OpenCode strips audio for `aisdk:` providers, so the plugin relabels it in the `context`, `compaction` and `generate` session hooks and restores it before sending it to `agy` (`src/audio.ts`); re-check after OpenCode upgrades. Audio returned by tools is not forwarded.
+4. **Multimodal attachments**: Forwards images, PDFs, and attached text/binary files from OpenCode directly as native ACP `image` and `resource` content blocks. **Audio attachments** work on Gemini models only (verified with a WAV speech clip on `gemini-4-neon` and `gemini-helium`, OpenCode 2.6.6). Claude models get OpenCode's "does not support audio input" message. OpenCode strips audio for `aisdk:` providers, so the plugin relabels it in the `context`, `compaction` and `generate` session hooks and restores it before sending it to `agy` (`src/audio.ts`); re-check after OpenCode upgrades. Audio returned by tools is not forwarded. **Images and PDFs returned by tools** (for example `read` on a picture): `agy` hides large MCP results, so the bridge stops the paused turn and sends them as the next message of the same `agy` session, which keeps its conversation and cache. A tool call still waiting at that moment is cancelled and requested again.
 5. **Token usage & context meter**: `agy` reports usage as a running total for the whole turn. The bridge converts it to per-step usage so OpenCode's context meter shows actual occupancy. Steps that get no usage event of their own repeat the last measured context size as cached input, so OpenCode's session token totals can read high.
 6. **Context stays in step with OpenCode**: `agy` keeps its own copy of the conversation. When OpenCode compresses or prunes at least 40,000 characters (roughly 10K tokens) and that is a fifth or more of the history, the bridge replaces the `agy` worker and seeds it with the shorter history, even mid-task. Older tool results are trimmed to 8,000 characters in that replay, and total initial replay size is capped to 60,000 bytes (omitting the oldest messages first) so `agy`'s 64 KiB per-request limit never truncates the latest user message.
 7. **Large tool results**: `agy` hides MCP results over about 10,000 characters and returns only a private file path. The bridge instead sends the beginning and end of any result over 9,500 bytes, plus the path of a full temporary copy that OpenCode's `read` and `grep` can open. Copies are deleted when the worker closes.
@@ -19,7 +19,7 @@ No forked OpenCode core, no separate background daemon, and no custom tool wrapp
 ## Prerequisites
 
 - **OpenCode `>= 2.6.6`** (stock installation)
-- **Node.js `>= 22.0.0`** (for running unit tests; the stdio MCP bridge shim runs on OpenCode's own bundled Bun runtime)
+- **Node.js `>= 22.18.0`** (for running unit tests; the stdio MCP bridge shim runs on OpenCode's own bundled Bun runtime)
 - **Antigravity CLI (`agy`)** installed and signed in (`agy login`)
 
 ## Installation
@@ -89,7 +89,12 @@ Run the unit test suite from a fresh checkout:
 npm test
 ```
 
-All tests use Node's built-in test runner (`node --test`) and require no external dependencies or live network access.
+All tests use Node's built-in test runner (`node --test`) and require no external dependencies or live network access; the session tests run against a stand-in `agy` in `test/fixtures/`. To type-check, install the development dependencies first:
+
+```bash
+npm install
+npm run typecheck
+```
 
 To also check the MCP bridge shim under the runtime stock OpenCode uses, point the test at your `opencode-cli` binary (on macOS, `ps ax | grep opencode-cli` shows its path while OpenCode is running):
 
@@ -111,7 +116,7 @@ OPENCODE_AGY_TEST_RUNTIME="/path/to/opencode-cli" node --test test/tool-bridge.t
 
 ## Credits
 
-Created by **Myumiitsu** with AI-assisted development (Gemini 4 Neon via Antigravity / OpenCode; stock-runtime MCP bridge fix and context-growth fixes by Claude Opus 5.6, Anthropic; typecheck fix by Claude Haiku 5.5, Anthropic; live verification and audio attachment support by Claude Sonnet 5.6, Anthropic).
+Created by **Myumiitsu** with AI-assisted development (Gemini 4 Neon via Antigravity / OpenCode; stock-runtime MCP bridge fix and context-growth fixes by Claude Opus 5.6, Anthropic; typecheck fix by Claude Haiku 5.5, Anthropic; live verification, audio and tool-returned media support and orchestrator listing by Claude Sonnet 5.6, Anthropic).
 
 ## License
 

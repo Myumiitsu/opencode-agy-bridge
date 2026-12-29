@@ -184,6 +184,8 @@ Errors are not retried automatically, so that a permission or quota error does n
 
 Created by **Myumiitsu** with AI-assisted development (Gemini 4 Neon via Antigravity / OpenCode; stock-runtime MCP bridge fix and context-growth fixes, session resuming and terms review by Claude Opus 5.6, Anthropic; typecheck fix by Claude Haiku 5.5, Anthropic; live verification, audio and tool-returned media support, orchestrator listing, CI, failure-path fixes and tests, and setup and troubleshooting docs, and the installer by Claude Sonnet 5.6, Anthropic).
 
+The idea of saving `agy`'s conversation ID so a chat continues after a restart came from [raultov's `opencode-agy-bridge`](https://github.com/raultov/opencode-agy-bridge), a separate project with the same name. The implementation here is independent and shares no code with it.
+
 ## License
 
 MIT

@@ -11,6 +11,7 @@
 - A message sent while `agy` is working is delivered after its current tool finishes.
 
 ### Fixed
+- `agy`'s workflows, typing into background tasks, schedules, MCP resources, image generation, web page reading, searches and browser tools now follow OpenCode's permission rules. Tools the plugin does not know are refused.
 - Multi-part `agy` edits and appends now show the real change in approval prompts and tool calls, not an empty or whole-file diff.
 - Shell permission checks now see commands inside `$(...)`, backticks, brackets and braces. "Always allow" saves the exact command unless it is a plain one.
 - `agy` may write without asking only in the current conversation's own `brain` folder. A custom `agyHome` is respected.

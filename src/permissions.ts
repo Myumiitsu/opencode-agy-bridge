@@ -140,6 +140,29 @@ function shellQuestion(command: string): PermissionQuestion {
   }
 }
 
+/** Tools that only plan, talk between agents or look after tasks. What their subagents do is checked call by call. */
+const UNCHECKED_TOOLS: ReadonlySet<string> = new Set([
+  "update_steps", "ask_question", "ask_permission", "list_permissions", "define_subagent", "manage_subagents",
+  "send_message", "manage_inbox", "post_message", "read_board", "swarm_wait", "submit_verdict",
+  "search_transcript", "list_resources",
+])
+/** Search and listing tools that some `agy` agents have. They are checked as reads of where they look. */
+const SEARCH_TOOLS: ReadonlySet<string> = new Set(["list_dir", "list_directory", "grep_search", "search_files", "find_by_name"])
+const CHECKED_TOOLS: ReadonlySet<string> = new Set([
+  "read_file", "write_file", "edit_file", "run_command", "search_web", "invoke_subagent", "swarm", "run_workflow",
+  "call_mcp_tool", "manage_task", "schedule", "read_resource", "generate_image", "read_url", "read_url_content",
+])
+
+/** Whether the plugin knows what a tool does. Anything else is refused rather than run unchecked. */
+export function isKnownTool(name: string): boolean {
+  return (
+    CHECKED_TOOLS.has(name) || UNCHECKED_TOOLS.has(name) || SEARCH_TOOLS.has(name) ||
+    name.startsWith("mcp_") || name.startsWith("browser_")
+  )
+}
+
+const text = (value: unknown) => (typeof value === "string" ? value : "")
+
 /** What to ask OpenCode before `agy` runs one of its own tools. An empty list means nothing to ask. */
 export function questionsFor(
   name: string,
@@ -178,13 +201,46 @@ export function questionsFor(
       return [{ action: "websearch", resources: [String(args.query ?? "*")], save: ["*"] }]
     case "invoke_subagent":
     case "swarm":
-    case "run_workflow":
       return [{ action: "subagent", resources: ["*"], save: ["*"] }]
+    case "run_workflow": {
+      // A workflow is a Python script, so it needs what a command needs. Only that exact script is remembered.
+      const script = `run_workflow ${JSON.stringify(args)}`
+      return [
+        { action: "subagent", resources: ["*"], save: ["*"] },
+        { action: "shell", resources: [script], save: [script], metadata: { command: script } },
+      ]
+    }
+    case "manage_task": {
+      if (["list", "status", "kill"].includes(text(args.Action))) return []
+      // Input is typed into a running program, which may be a shell.
+      const input = text(args.Input) || `manage_task ${text(args.Action)}`
+      return [{ ...shellQuestion(input), save: [input] }]
+    }
+    case "schedule": {
+      const when = args.CronExpression ? `cron ${args.CronExpression}` : `timer ${args.DurationSeconds ?? ""}s`
+      return [{ action: "schedule", resources: [when], save: ["*"], metadata: { prompt: text(args.Prompt) } }]
+    }
+    case "read_resource":
+      return [{ action: `${args.ServerName}_read_resource`, resources: [text(args.Uri) || "*"], save: ["*"] }]
+    case "read_url":
+    case "read_url_content":
+      return [{ action: "webfetch", resources: [text(args.Url) || "*"], save: ["*"] }]
+    case "generate_image": {
+      const images = Array.isArray(args.ImagePaths) ? args.ImagePaths : []
+      return [
+        ...images.flatMap((Path) => questionsFor("read_file", { Path }, cwd, home, conversations)),
+        { action: "generate_image", resources: [text(args.ImageName) || "*"], save: ["*"] },
+      ]
+    }
     case "call_mcp_tool":
       return [{ action: `${args.ServerName}_${args.ToolName}`, resources: ["*"], save: ["*"] }]
     default:
-      // MCP servers from the project's own `agy` settings. The rest (plans, task control)
-      // touches nothing by itself. The tools a subagent uses are checked one by one.
+      if (SEARCH_TOOLS.has(name)) {
+        const Path = text(args.Path ?? args.DirectoryPath ?? args.SearchPath ?? args.SearchDirectory) || cwd
+        return questionsFor("read_file", { Path }, cwd, home, conversations)
+      }
+      if (name.startsWith("browser_")) return [{ action: "browser", resources: [text(args.Url) || "*"], save: ["*"] }]
+      // MCP servers from the project's own `agy` settings.
       return name.startsWith("mcp_") ? [{ action: name.slice(4), resources: ["*"], save: ["*"] }] : []
   }
 }
@@ -246,6 +302,10 @@ export function createAuthorizer(ctx: Plugin.Context, options: AgyPluginOptions 
       }
     }
     const onAbort = () => void withdraw().catch(() => {})
+    if (!isKnownTool(name)) {
+      console.warn(`[${PLUGIN_ID}] refused an agy tool it does not know: ${name}`)
+      return { decision: "deny", reason: `The plugin does not know the tool "${name}", so it was not run. Use another tool.` }
+    }
     signal.addEventListener("abort", onAbort, { once: true })
     try {
       for (const question of questionsFor(name, args, ctx.location.directory, home, conversations)) {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { createAuthorizer, isKnownTool, questionsFor } from "../src/permissions.ts"
+import { createAuthorizer, isKnownTool, questionsFor } from "../src/agy/permissions.ts"
 
 const ask = (name: string, args: Record<string, unknown> = {}) => questionsFor(name, args, "/w", "/h")
 const actions = (name: string, args?: Record<string, unknown>) => ask(name, args).map((q) => q.action)

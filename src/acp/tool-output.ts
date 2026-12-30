@@ -3,14 +3,14 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 
 /**
- * `agy` shows the model nothing from an MCP result above roughly 10,000 characters: it saves the
- * output to its own private folder and returns only a path. Stay below that limit.
+ * Some agents show the model nothing from a large MCP result (above roughly 10,000 characters) and
+ * only return the path of a private copy. Stay below that limit.
  */
 export const MAX_INLINE_RESULT_BYTES = 9_500
 const PREVIEW_HEAD_BYTES = 6_000
 const PREVIEW_TAIL_BYTES = 2_000
 
-/** Keeps full copies of oversized tool results for as long as one `agy` worker lives. */
+/** Keeps full copies of oversized tool results for as long as one worker lives. */
 export class ToolOutputStore {
   private dir: string | undefined
   private count = 0
@@ -41,7 +41,7 @@ export class ToolOutputStore {
       if (!this.dir) {
         const parent = join(realpathSync(tmpdir()), "opencode")
         mkdirSync(parent, { recursive: true })
-        this.dir = mkdtempSync(join(parent, "agy-bridge-"))
+        this.dir = mkdtempSync(join(parent, "acp-results-"))
       }
       const path = join(this.dir, `result-${++this.count}.txt`)
       writeFileSync(path, text, { mode: 0o600 })

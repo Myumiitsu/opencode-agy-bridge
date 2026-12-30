@@ -91,9 +91,9 @@ readline.createInterface({ input: process.stdin }).on("line", async (line) => {
   if (text.includes("please measure")) update({ sessionUpdate: "usage_update", used: 10, size: 200000 })
   const running = native && Promise.all(JSON.parse(native[1]).map(runNative))
   if (text.includes("please read")) {
-    await fetch(`${bridge.OPENCODE_AGY_BRIDGE_URL}/tools/call`, {
+    await fetch(`${bridge.OPENCODE_ACP_BRIDGE_URL}/tools/call`, {
       method: "POST",
-      headers: { authorization: `Bearer ${bridge.OPENCODE_AGY_BRIDGE_TOKEN}` },
+      headers: { authorization: `Bearer ${bridge.OPENCODE_ACP_BRIDGE_TOKEN}` },
       body: JSON.stringify({ name: "grep", arguments: {} }),
     }).then((response) => response.json())
   }

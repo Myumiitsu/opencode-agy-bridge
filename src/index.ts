@@ -4,7 +4,7 @@ import { probeAgyStatus } from "./agy/catalog.ts"
 import { AgySessionManager } from "./agy/sessions.ts"
 import { registerAISDK } from "./aisdk.ts"
 import { registerIntegration } from "./integration.ts"
-import { createAuthorizer } from "./permissions.ts"
+import { createAuthorizer } from "./agy/permissions.ts"
 import { registerProvider, type ProviderController } from "./provider.ts"
 
 export default Plugin.define({

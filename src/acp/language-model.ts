@@ -7,15 +7,9 @@ import type {
   LanguageModelV3StreamResult,
   LanguageModelV3Usage,
 } from "@ai-sdk/provider"
-import {
-  EFFORT_ORDER,
-  PROVIDER_ID,
-  AGENT_HEADER, REQUEST_KIND_HEADER,
-  SESSION_ID_HEADER,
-  type EffortLevel,
-} from "./constants.ts"
-import type { AcpUsage } from "./agy/acp-client.ts"
-import type { AgySessionManager, StepEvent } from "./agy/sessions.ts"
+import { AGENT_HEADER, EFFORT_ORDER, REQUEST_KIND_HEADER, SESSION_ID_HEADER, type EffortLevel } from "./constants.ts"
+import type { AcpUsage } from "./client.ts"
+import type { AcpSessionManager, StepEvent } from "./sessions.ts"
 
 const EMPTY_USAGE: LanguageModelV3Usage = {
   inputTokens: { total: undefined, noCache: undefined, cacheRead: undefined, cacheWrite: undefined },
@@ -25,7 +19,7 @@ const EMPTY_USAGE: LanguageModelV3Usage = {
 export function toLanguageModelUsage(usage?: AcpUsage): LanguageModelV3Usage {
   if (!usage) return EMPTY_USAGE
 
-  // In `agy acp`, `inputTokens` is non-cached input tokens (separate from cachedReadTokens/cachedWriteTokens).
+  // In ACP, `inputTokens` is non-cached input tokens (separate from cachedReadTokens/cachedWriteTokens).
   const cacheRead = usage.cachedReadTokens
   const cacheWrite = usage.cachedWriteTokens
   const noCache =
@@ -61,21 +55,22 @@ export function toLanguageModelUsage(usage?: AcpUsage): LanguageModelV3Usage {
   }
 }
 
-export class AgyLanguageModel implements LanguageModelV3 {
+export class AcpLanguageModel implements LanguageModelV3 {
   readonly specificationVersion = "v3" as const
-  readonly provider = PROVIDER_ID
+  readonly provider: string
   readonly supportedUrls = {}
 
   readonly modelId: string
-  private readonly sessions: AgySessionManager
+  private readonly sessions: AcpSessionManager
 
-  constructor(modelId: string, sessions: AgySessionManager) {
+  constructor(modelId: string, sessions: AcpSessionManager) {
     this.modelId = modelId
     this.sessions = sessions
+    this.provider = sessions.agent.providerID
   }
 
   async doGenerate(_options: LanguageModelV3CallOptions): Promise<never> {
-    throw new Error("AGY Bridge models only support streaming")
+    throw new Error(`${this.provider} models only support streaming`)
   }
 
   async doStream(options: LanguageModelV3CallOptions): Promise<LanguageModelV3StreamResult> {
@@ -93,7 +88,7 @@ export class AgyLanguageModel implements LanguageModelV3 {
     const isPrimary = kind === undefined || kind === "primary"
     const sessionID = isPrimary ? sessionHeader : undefined
 
-    const providerOpts = options.providerOptions?.[PROVIDER_ID] as Record<string, unknown> | undefined
+    const providerOpts = options.providerOptions?.[this.provider] as Record<string, unknown> | undefined
     const effort = parseEffort(providerOpts?.effort)
 
     let cancelled = false
@@ -101,7 +96,7 @@ export class AgyLanguageModel implements LanguageModelV3 {
 
     const stream = new ReadableStream<LanguageModelV3StreamPart>({
       start: (controller) => {
-        const messageId = `agy_${randomUUID().replace(/-/g, "").slice(0, 16)}`
+        const messageId = `acp_${randomUUID().replace(/-/g, "").slice(0, 16)}`
         let activeBlock: { kind: "text" | "reasoning"; id: string } | undefined
         let blockIndex = 0
         let finished = false

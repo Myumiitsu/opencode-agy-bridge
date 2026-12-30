@@ -1,4 +1,5 @@
 import type { LanguageModelV3FunctionTool } from "@ai-sdk/provider"
+import type { NativeStatus, NativeToolUpdate } from "../acp/agent.ts"
 import { MCP_SERVER_NAME } from "../constants.ts"
 
 /** OpenCode tools that `agy` has its own version of. Everything else is offered to it over MCP. */
@@ -7,15 +8,7 @@ const REPLACED_BY_AGY = new Set(["read", "write", "edit", "patch", "apply_patch"
 /** `agy`'s own tools that change files, which OpenCode must have checked before they finish. */
 export const EDIT_TOOLS: ReadonlySet<string> = new Set(["write_file", "edit_file"])
 
-export type NativeStatus = "running" | "completed" | "failed"
-
-export interface NativeToolUpdate {
-  readonly id: string
-  readonly name: string
-  readonly input: Record<string, unknown>
-  readonly status: NativeStatus
-  readonly output: string
-}
+export type { NativeStatus, NativeToolUpdate }
 
 export function toolsForAgy(tools: readonly LanguageModelV3FunctionTool[]): LanguageModelV3FunctionTool[] {
   return tools.filter((tool) => !REPLACED_BY_AGY.has(tool.name))

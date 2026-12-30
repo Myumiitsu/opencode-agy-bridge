@@ -3,8 +3,8 @@ import { spawn } from "node:child_process"
 import { existsSync, readFileSync } from "node:fs"
 import readline from "node:readline"
 import test from "node:test"
-import { OpenCodeToolBridge } from "../src/agy/tool-bridge.ts"
-import { MAX_INLINE_RESULT_BYTES, ToolOutputStore } from "../src/agy/tool-output.ts"
+import { OpenCodeToolBridge } from "../src/acp/tool-bridge.ts"
+import { MAX_INLINE_RESULT_BYTES, ToolOutputStore } from "../src/acp/tool-output.ts"
 
 test("OpenCodeToolBridge + stdio MCP shim round-trips tools/list and paused tools/call", async () => {
   const bridge = new OpenCodeToolBridge()

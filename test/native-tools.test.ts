@@ -9,7 +9,7 @@ import type { LanguageModelV3FunctionTool, LanguageModelV3Prompt } from "@ai-sdk
 import { describeTools, personalInstructions } from "../src/agy/customization.ts"
 import { toolsForAgy } from "../src/agy/native-tools.ts"
 import { AgySessionManager, type SessionHost, type StepEvent } from "../src/agy/sessions.ts"
-import { createAuthorizer, questionsFor, splitCommands, type ToolCheck } from "../src/permissions.ts"
+import { createAuthorizer, questionsFor, splitCommands, type ToolCheck } from "../src/agy/permissions.ts"
 
 type Message = LanguageModelV3Prompt[number]
 const say = (text: string): Message => ({ role: "user", content: [{ type: "text", text }] })

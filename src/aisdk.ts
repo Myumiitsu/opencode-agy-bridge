@@ -8,7 +8,7 @@ import {
 } from "./constants.ts"
 import { acceptsAudio, disguiseAudioParts } from "./audio.ts"
 import type { AgySessionManager } from "./agy/sessions.ts"
-import { AgyLanguageModel } from "./language-model.ts"
+import { AcpLanguageModel } from "./acp/language-model.ts"
 
 export async function registerAISDK(ctx: Plugin.Context, sessions: AgySessionManager): Promise<void> {
   await ctx.aisdk.hook(
@@ -16,7 +16,7 @@ export async function registerAISDK(ctx: Plugin.Context, sessions: AgySessionMan
     (event) => {
       if (event.package !== PROVIDER_PACKAGE) return
       event.sdk = {
-        languageModel: (modelID: string) => new AgyLanguageModel(modelID, sessions),
+        languageModel: (modelID: string) => new AcpLanguageModel(modelID, sessions),
       }
     },
     { providerID: PROVIDER_ID },

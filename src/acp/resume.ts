@@ -1,17 +1,17 @@
 import { createHash } from "node:crypto"
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
 
-/** Where `agy`'s saved copy of a conversation stands. Holds IDs, sizes and hashes, never message text. */
+/** Where the agent's saved copy of a conversation stands. Holds IDs, sizes and hashes, never message text. */
 export interface ResumeRecord {
-  readonly agySessionId: string
-  /** Hashes of the last messages `agy` had received. */
+  readonly agentSessionId: string
+  /** Hashes of the last messages the agent had received. */
   readonly anchor: readonly string[]
-  /** The turn finished, so `agy` also holds the reply that follows the anchor. */
+  /** The turn finished, so the agent also holds the reply that follows the anchor. */
   readonly finished: boolean
   readonly historyChars: number
   readonly staleHistoryChars: number
   readonly toolSignature: string
-  /** Hashes of the tools `agy` last heard about, by name. Missing in older records. */
+  /** Hashes of the tools the agent last heard about, by name. Missing in older records. */
   readonly tools?: Readonly<Record<string, string>>
 }
 
@@ -38,7 +38,10 @@ export class ResumeStore {
   async load(sessionID: string): Promise<ResumeRecord | undefined> {
     await this.queue
     const raw = await this.storage?.get(KEY_PREFIX + sessionID).catch(() => undefined)
-    return isRecord(raw) ? raw : undefined
+    // Records written before the rename use `agySessionId`.
+    const record =
+      raw && typeof raw === "object" && "agySessionId" in raw ? { ...raw, agentSessionId: raw.agySessionId } : raw
+    return isRecord(record) ? record : undefined
   }
 
   save(sessionID: string, record: ResumeRecord): void {
@@ -66,7 +69,7 @@ function isRecord(raw: unknown): raw is ResumeRecord {
   if (!raw || typeof raw !== "object") return false
   const item = raw as Partial<ResumeRecord>
   return (
-    typeof item.agySessionId === "string" &&
+    typeof item.agentSessionId === "string" &&
     Array.isArray(item.anchor) &&
     item.anchor.length > 0 &&
     typeof item.finished === "boolean" &&
@@ -96,8 +99,8 @@ export function historyAnchor(prompt: LanguageModelV3Prompt): string[] {
 }
 
 /**
- * The messages `agy` has not seen yet, or undefined if the saved point is no longer in the history
- * (for example after a revert) or nothing follows it. `agy` must then start from a full replay.
+ * The messages the agent has not seen yet, or undefined if the saved point is no longer in the history
+ * (for example after a revert) or nothing follows it. the agent must then start from a full replay.
  */
 export function messagesSince(prompt: LanguageModelV3Prompt, record: ResumeRecord): LanguageModelV3Prompt | undefined {
   const messages = conversation(prompt)

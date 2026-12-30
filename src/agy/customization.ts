@@ -3,7 +3,8 @@ import { homedir, tmpdir } from "node:os"
 import { basename, dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import type { LanguageModelV3FunctionTool, LanguageModelV3Prompt } from "@ai-sdk/provider"
-import { realPath } from "../permissions.ts"
+import { realPath } from "../acp/permissions.ts"
+import { systemText } from "../acp/replay.ts"
 
 const HOOK_PATH = fileURLToPath(new URL("../../bin/agy-permission-hook.mjs", import.meta.url))
 /** Permission questions wait for the user, so the hook may run for a day. */
@@ -14,10 +15,6 @@ const MAX_RULE_CHARS = 11_000
 const TOOL_NOTES = `The \`opencode\` MCP server adds the user's extra tools, such as their skills, subagents and connected services.
 
 For a server, watcher or any other command that should keep running after your reply, use its \`shell\` tool with \`background: true\`. Commands started with \`run_command\` hold up your reply until they end.`
-
-export function systemText(prompt: LanguageModelV3Prompt): string {
-  return prompt.flatMap((msg) => (msg.role === "system" ? [msg.content] : [])).join("\n\n")
-}
 
 /** `agy` reads `AGENTS.md` and `GEMINI.md` itself, from the working folder up to the repository root. */
 function isReadByAgy(path: string, cwd: string): boolean {

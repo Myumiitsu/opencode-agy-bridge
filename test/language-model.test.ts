@@ -1,23 +1,20 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import type { LanguageModelV3FunctionTool, LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider"
-import { parseAcpUsage } from "../src/agy/acp-client.ts"
-import { AgyLanguageModel, toLanguageModelUsage } from "../src/language-model.ts"
-import {
-  accumulateStepUsage,
-  diffTurnUsage,
-  extractTrailingToolResults,
-  formatPromptForAgy,
-  nextStaleHistoryChars,
-  shouldRebuildForStaleHistory,
-  stepUsageOrCarried,
-  type AgySessionManager,
-  type SessionRunRequest,
-} from "../src/agy/sessions.ts"
-import { computeToolCatalogSignature, formatToolCatalogChanges, formatToolCatalogForPrompt, toolCatalogHashes } from "../src/agy/tool-bridge.ts"
+import { parseAcpUsage } from "../src/acp/client.ts"
+import { AcpLanguageModel as AgyLanguageModel, toLanguageModelUsage } from "../src/acp/language-model.ts"
+import type { AgySessionManager, SessionRunRequest } from "../src/agy/sessions.ts"
+import { extractTrailingToolResults, formatPrompt, nextStaleHistoryChars, shouldRebuildForStaleHistory } from "../src/acp/replay.ts"
+import { accumulateStepUsage, diffTurnUsage, stepUsageOrCarried } from "../src/acp/usage.ts"
+import { createAgyAgent } from "../src/agy/agent.ts"
+import { computeToolCatalogSignature, formatToolCatalogChanges, formatToolCatalogForPrompt, toolCatalogHashes } from "../src/acp/tool-bridge.ts"
+
+const formatPromptForAgy = (...args: Parameters<typeof formatPrompt> extends [unknown, ...infer Rest] ? Rest : never) =>
+  formatPrompt(createAgyAgent({}), ...args)
 
 test("AgyLanguageModel streams reasoning, text, tool-call, usage, and finish parts in v3 format", async () => {
   const fakeSessions = {
+    agent: { providerID: "agy-bridge" },
     async run(request: SessionRunRequest) {
       assert.equal(request.modelId, "gemini-4-neon")
       assert.equal(request.effort, "high")

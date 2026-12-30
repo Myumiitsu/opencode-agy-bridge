@@ -1,9 +1,7 @@
-import { readFileSync } from "node:fs"
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
 import readline from "node:readline"
-import { MCP_SERVER_NAME, PLUGIN_ID, type AgyPluginOptions, type EffortLevel } from "../constants.ts"
-import { buildAgyEnv } from "./binary.ts"
-import { isOpenCodeTool, parseNativeToolUpdate, type NativeToolUpdate } from "./native-tools.ts"
+import type { AcpAgent, NativeToolUpdate } from "./agent.ts"
+import type { AcpOptions, EffortLevel } from "./constants.ts"
 
 export interface AcpMcpServerConfig {
   readonly name: string
@@ -40,19 +38,19 @@ export type AcpUpdateEvent =
   | { readonly type: "usage"; readonly usage: AcpUsage }
   | { readonly type: "native-tool"; readonly update: NativeToolUpdate }
 
-export interface AgyToolCall {
+export interface AgentToolCall {
   readonly id: string
   readonly name: string
   readonly args: Record<string, unknown>
-  /** `agy`'s ID for the calling conversation, and for the one that started it. */
+  /** The agent's ID for the calling conversation, and for the one that started it. */
   readonly conversations?: readonly string[]
 }
 
 export interface AcpClientHost {
   /** Folder with the permission hook and the user's instructions. */
   readonly customizationDir: string
-  /** Decides a tool call that `agy` itself asks about. */
-  readonly approve: (call: AgyToolCall) => Promise<boolean>
+  /** Decides a tool call that the agent itself asks about. */
+  readonly approve: (call: AgentToolCall) => Promise<boolean>
 }
 
 export interface AcpPromptResult {
@@ -61,15 +59,6 @@ export interface AcpPromptResult {
 }
 
 const START_TIMEOUT_MS = 60_000
-const CLIENT_INFO = {
-  name: PLUGIN_ID,
-  title: "AGY Bridge for OpenCode",
-  version: (JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version: string }).version,
-}
-/** Shows OpenCode's tools to the model directly instead of behind a lookup. */
-const SESSION_META = { antigravity: { eagerMcpServers: [MCP_SERVER_NAME] } }
-const SIGN_IN_HINT = "Antigravity CLI (`agy`) is not signed in. Run `agy login` in your terminal, then try again."
-
 /** `exitCode` stays null for a process killed by a signal. */
 function hasExited(child: ChildProcessWithoutNullStreams): boolean {
   return child.exitCode !== null || child.signalCode !== null
@@ -87,11 +76,11 @@ interface PermissionOption {
 }
 
 /**
- * JSON-RPC 2.0 stdio client for `agy acp`.
+ * JSON-RPC 2.0 stdio client for an ACP agent.
  * Permission requests for tools served by the plugin's own `opencode` MCP bridge are approved,
- * because OpenCode gates their execution; the host decides about `agy`'s own tools.
+ * because OpenCode gates their execution; the host decides about the agent's own tools.
  */
-export class AgyAcpClient {
+export class AcpClient {
   private child: ChildProcessWithoutNullStreams | undefined
   private nextId = 1
   private pending = new Map<number, PendingRpc>()
@@ -105,10 +94,12 @@ export class AgyAcpClient {
 
   private readonly binaryPath: string
   private readonly cwd: string
-  private readonly options: AgyPluginOptions
+  private readonly options: AcpOptions
+  private readonly agent: AcpAgent
   private readonly host: AcpClientHost
 
-  constructor(binaryPath: string, cwd: string, options: AgyPluginOptions, host: AcpClientHost) {
+  constructor(agent: AcpAgent, binaryPath: string, cwd: string, options: AcpOptions, host: AcpClientHost) {
+    this.agent = agent
     this.host = host
     this.binaryPath = binaryPath
     this.cwd = cwd
@@ -119,12 +110,12 @@ export class AgyAcpClient {
     return !this.closed && this.child !== undefined && !hasExited(this.child)
   }
 
-  /** The ID under which `agy` saves this conversation. */
-  get agySessionId(): string | undefined {
+  /** The ID under which the agent saves this conversation. */
+  get agentSessionId(): string | undefined {
     return this.sessionId
   }
 
-  /** Whether `agy` reopened the requested conversation instead of starting an empty one. */
+  /** Whether the agent reopened the requested conversation instead of starting an empty one. */
   get resumed(): boolean {
     return this.resumedSession
   }
@@ -135,15 +126,11 @@ export class AgyAcpClient {
 
   async start(mcpServers: readonly AcpMcpServerConfig[], resumeSessionId?: string): Promise<void> {
     if (this.child) return
-    const args = ["acp"]
-    if (this.options.sandbox) args.push("--sandbox")
-    if (this.options.disableTelemetry) args.push("--disable-telemetry")
-    args.push("--include-default-customizations=false", "--add-dir", this.host.customizationDir)
-    if (this.options.extraArgs?.length) args.push(...this.options.extraArgs)
+    const args = this.agent.args(this.host.customizationDir)
 
     const child = spawn(this.binaryPath, args, {
       cwd: this.cwd,
-      env: buildAgyEnv(this.options),
+      env: this.agent.env(),
       stdio: ["pipe", "pipe", "pipe"],
     })
     this.child = child
@@ -167,7 +154,7 @@ export class AgyAcpClient {
       this.closed = true
       const detail = this.stderrTail.trim().slice(-240)
       const suffix = detail ? `: ${detail}` : ""
-      const reason = new Error(`agy acp exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "null"})${suffix}`)
+      const reason = new Error(`${this.agent.name} acp exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "null"})${suffix}`)
       for (const entry of this.pending.values()) {
         entry.reject(reason)
       }
@@ -185,7 +172,7 @@ export class AgyAcpClient {
     let timer: ReturnType<typeof setTimeout> | undefined
     const timeout = new Promise<never>((_, reject) => {
       const limit = this.options.startTimeoutMs ?? START_TIMEOUT_MS
-      timer = setTimeout(() => reject(new Error(`agy acp did not start within ${limit / 1000} seconds`)), limit)
+      timer = setTimeout(() => reject(new Error(`${this.agent.name} acp did not start within ${limit / 1000} seconds`)), limit)
     })
     try {
       await Promise.race([this.handshake(mcpServers, resumeSessionId), timeout])
@@ -197,14 +184,14 @@ export class AgyAcpClient {
   private async handshake(mcpServers: readonly AcpMcpServerConfig[], resumeSessionId?: string): Promise<void> {
     const init = (await this.rpc("initialize", {
       protocolVersion: 1,
-      clientInfo: CLIENT_INFO,
+      clientInfo: this.agent.clientInfo,
       clientCapabilities: {},
     })) as {
       protocolVersion?: number
       agentCapabilities?: { sessionCapabilities?: { resume?: unknown } }
     }
     if (init?.protocolVersion !== 1) {
-      throw new Error(`Unsupported agy ACP protocolVersion: ${String(init?.protocolVersion)}`)
+      throw new Error(`Unsupported ${this.agent.name} ACP protocolVersion: ${String(init?.protocolVersion)}`)
     }
 
     if (resumeSessionId && init.agentCapabilities?.sessionCapabilities?.resume) {
@@ -213,7 +200,7 @@ export class AgyAcpClient {
           sessionId: resumeSessionId,
           cwd: this.cwd,
           mcpServers,
-          _meta: SESSION_META,
+          _meta: this.agent.sessionMeta,
         })
         this.sessionId = resumeSessionId
         this.resumedSession = true
@@ -226,22 +213,22 @@ export class AgyAcpClient {
     const created = (await this.rpc("session/new", {
       cwd: this.cwd,
       mcpServers,
-      _meta: SESSION_META,
+      _meta: this.agent.sessionMeta,
     })) as { sessionId?: string }
     if (!created?.sessionId) {
-      throw new Error("agy ACP session/new did not return a sessionId")
+      throw new Error(`${this.agent.name} ACP session/new did not return a sessionId`)
     }
     this.sessionId = created.sessionId
   }
 
-  async ensureModel(agyModelId: string, effort: EffortLevel): Promise<void> {
+  async ensureModel(agentModelId: string, effort: EffortLevel): Promise<void> {
     if (!this.sessionId) throw new Error("ACP session not started")
-    const key = `${agyModelId}:${effort}`
+    const key = `${agentModelId}:${effort}`
     if (this.currentModelKey === key) return
 
     await this.rpc("session/set_model", {
       sessionId: this.sessionId,
-      modelId: agyModelId,
+      modelId: agentModelId,
     })
     try {
       await this.rpc("session/set_config_option", {
@@ -368,7 +355,7 @@ export class AgyAcpClient {
     }
     if (message.jsonrpc !== "2.0") return
 
-    // Incoming request or notification from agy acp
+    // Incoming request or notification from the agent
     if (typeof message.method === "string") {
       if (message.id !== undefined && message.id !== null) {
         this.handleServerRequest(message.id, message.method, (message.params ?? {}) as Record<string, unknown>)
@@ -389,7 +376,7 @@ export class AgyAcpClient {
       const err = message.error as { code?: number; message?: string }
       const detail = `ACP ${entry.method} failed (${err.code ?? "unknown"}): ${err.message ?? "error"}`
       const signedOut = /authentication required/i.test(err.message ?? "")
-      entry.reject(new Error(signedOut ? `${SIGN_IN_HINT} (${detail})` : detail))
+      entry.reject(new Error(signedOut ? `${this.agent.signInHint} (${detail})` : detail))
       return
     }
     entry.resolve(message.result)
@@ -409,7 +396,7 @@ export class AgyAcpClient {
         const outcome = chosen ? { outcome: "selected", optionId: chosen.optionId } : { outcome: "cancelled" }
         this.send({ jsonrpc: "2.0", id, result: { outcome } })
       }
-      if (isOpenCodeTool(toolCall.name, args)) return answer(true)
+      if (this.agent.isBridgeTool(toolCall.name, args)) return answer(true)
       this.host
         .approve({ id: toolCall.toolCallId ?? "", name: toolCall.name ?? "", args })
         .then(answer, () => answer(false))
@@ -431,11 +418,10 @@ export class AgyAcpClient {
       content?: { type?: string; text?: string }
       used?: unknown
       size?: unknown
-      _meta?: { antigravity?: { turnUsage?: Record<string, unknown> } }
     }
 
     if (update.sessionUpdate === "usage_update") {
-      const usage = parseAcpUsage(update._meta?.antigravity?.turnUsage, update.used, update.size)
+      const usage = parseAcpUsage(this.agent.turnUsage(update as Record<string, unknown>), update.used, update.size)
       if (usage) {
         this.onUpdate?.({ type: "usage", usage })
       }
@@ -443,7 +429,7 @@ export class AgyAcpClient {
     }
 
     if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
-      const native = parseNativeToolUpdate(update as Record<string, unknown>)
+      const native = this.agent.parseToolUpdate(update as Record<string, unknown>)
       if (native) this.onUpdate?.({ type: "native-tool", update: native })
       return
     }

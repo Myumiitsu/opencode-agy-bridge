@@ -2,9 +2,9 @@ import { createHash, randomBytes, randomUUID } from "node:crypto"
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http"
 import { fileURLToPath } from "node:url"
 import type { LanguageModelV3FunctionTool } from "@ai-sdk/provider"
-import { MCP_SERVER_NAME } from "../constants.ts"
-import type { Verdict } from "../permissions.ts"
-import type { AgyToolCall } from "./acp-client.ts"
+import { MCP_SERVER_NAME } from "./constants.ts"
+import type { Verdict } from "./permissions.ts"
+import type { AgentToolCall } from "./client.ts"
 import { ToolOutputStore } from "./tool-output.ts"
 
 export interface McpToolDefinition {
@@ -84,7 +84,7 @@ function summarizeDescription(description?: string): string {
 
 /**
  * Renders a compact, exact-parameter-name catalog of OpenCode's bridged tools.
- * `agy` lists MCP tools when a session starts, so this is how it learns of later changes.
+ * Agents list MCP tools when a session starts, so this is how it learns of later changes.
  */
 export function formatToolCatalogForPrompt(tools: readonly LanguageModelV3FunctionTool[]): string {
   return [...toolCatalogLines(tools).values()].join("\n")
@@ -150,7 +150,7 @@ interface PendingCall {
 
 /**
  * Localhost HTTP bridge paired with `bin/opencode-mcp-bridge.mjs`.
- * When `agy acp` invokes an OpenCode tool, this bridge pauses the MCP `tools/call`
+ * When the agent invokes an OpenCode tool, this bridge pauses the MCP `tools/call`
  * request and notifies the active `LanguageModelV3` stream so OpenCode can run the
  * tool under its own permission system and return the `tool-result` on the next step.
  */
@@ -164,7 +164,7 @@ export class OpenCodeToolBridge {
   private pending = new Map<string, PendingCall>()
   private readonly outputs = new ToolOutputStore()
   private onToolCall: ((event: BridgedToolCallEvent) => void) | undefined
-  private onPermission: ((call: AgyToolCall) => Promise<Verdict>) | undefined
+  private onPermission: ((call: AgentToolCall) => Promise<Verdict>) | undefined
 
   get url(): string {
     return `http://127.0.0.1:${this.port}`
@@ -179,8 +179,8 @@ export class OpenCodeToolBridge {
         // Stock OpenCode is a compiled Bun executable: without this, `process.execPath <script>`
         // is parsed as an OpenCode CLI command. Node ignores the variable.
         { name: "BUN_BE_BUN", value: "1" },
-        { name: "OPENCODE_AGY_BRIDGE_URL", value: this.url },
-        { name: "OPENCODE_AGY_BRIDGE_TOKEN", value: this.token },
+        { name: "OPENCODE_ACP_BRIDGE_URL", value: this.url },
+        { name: "OPENCODE_ACP_BRIDGE_TOKEN", value: this.token },
       ],
     }
   }
@@ -193,8 +193,8 @@ export class OpenCodeToolBridge {
     this.onToolCall = handler
   }
 
-  /** Answers the hook that `agy` runs before each of its tool calls. */
-  setPermissionHandler(handler: (call: AgyToolCall) => Promise<Verdict>): void {
+  /** Answers the hook that the agent runs before each of its tool calls. */
+  setPermissionHandler(handler: (call: AgentToolCall) => Promise<Verdict>): void {
     this.onPermission = handler
   }
 
@@ -297,7 +297,7 @@ export class OpenCodeToolBridge {
         return
       }
 
-      const toolCallId = `agy_call_${randomUUID().replace(/-/g, "").slice(0, 16)}`
+      const toolCallId = `acp_call_${randomUUID().replace(/-/g, "").slice(0, 16)}`
       const inputJson = JSON.stringify(body?.arguments ?? {})
       const result = await new Promise<McpToolCallResult>((resolve) => {
         this.pending.set(toolCallId, { toolCallId, toolName: originalName, resolve })
@@ -310,7 +310,7 @@ export class OpenCodeToolBridge {
     }
 
     if (req.url === "/permission") {
-      const call = (body.toolCall ?? {}) as Partial<AgyToolCall>
+      const call = (body.toolCall ?? {}) as Partial<AgentToolCall>
       let verdict: Verdict = { decision: "deny", reason: "OpenCode could not check this tool call." }
       try {
         if (this.onPermission && call.id && call.name) {

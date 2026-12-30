@@ -7,14 +7,19 @@ import test from "node:test"
 import { setTimeout as sleep } from "node:timers/promises"
 import { fileURLToPath } from "node:url"
 import type { LanguageModelV3FunctionTool, LanguageModelV3Prompt } from "@ai-sdk/provider"
-import { AgyAcpClient } from "../src/agy/acp-client.ts"
+import { AcpClient } from "../src/acp/client.ts"
 import { mergeCatalogModels, parseAgyModelsOutput, resolveAgyModelId } from "../src/agy/catalog.ts"
 import { personalInstructions } from "../src/agy/customization.ts"
 import { toOpenCodeDisplay } from "../src/agy/native-tools.ts"
-import { ResumeStore } from "../src/agy/resume.ts"
-import { AgySessionManager, formatPromptForAgy, truncateMiddle, type SessionHost } from "../src/agy/sessions.ts"
-import { createAuthorizer, questionsFor, splitCommands, toRefusal, type ToolCheck } from "../src/permissions.ts"
+import { ResumeStore } from "../src/acp/resume.ts"
+import { AgySessionManager, type SessionHost } from "../src/agy/sessions.ts"
+import { formatPrompt, truncateMiddle } from "../src/acp/replay.ts"
+import { createAgyAgent } from "../src/agy/agent.ts"
+import { createAuthorizer, questionsFor, splitCommands, toRefusal, type ToolCheck } from "../src/agy/permissions.ts"
 import { registerProvider } from "../src/provider.ts"
+
+const formatPromptForAgy = (...args: Parameters<typeof formatPrompt> extends [unknown, ...infer Rest] ? Rest : never) =>
+  formatPrompt(createAgyAgent({}), ...args)
 
 const FAKE_AGY = fileURLToPath(new URL("./fixtures/fake-agy.mjs", import.meta.url))
 type Message = LanguageModelV3Prompt[number]
@@ -217,6 +222,7 @@ test("stopping a client leaves no kill timer or line reader behind", async (t) =
       script,
       `#!/usr/bin/env node
 import readline from "node:readline"
+
 setInterval(() => {}, 1000)
 readline.createInterface({ input: process.stdin }).on("line", (line) => {
   const { id, method } = JSON.parse(line)
@@ -226,7 +232,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
 `,
       { mode: 0o755 },
     )
-    const client = new AgyAcpClient(script, dir, {}, { customizationDir: dir, approve: async () => false })
+    const client = new AcpClient(createAgyAgent({}), script, dir, {}, { customizationDir: dir, approve: async () => false })
     await client.start([])
     const lines = (client as unknown as { lines: { close: () => void } }).lines
     const closed = t.mock.method(lines, "close")
@@ -295,7 +301,7 @@ test("the hook tells OpenCode which conversation is calling", async () => {
 
 test("the MCP shim reports the package's version", async () => {
   const child = spawn(process.execPath, [fileURLToPath(new URL("../bin/opencode-mcp-bridge.mjs", import.meta.url))], {
-    env: { ...process.env, OPENCODE_AGY_BRIDGE_URL: "http://127.0.0.1:1", OPENCODE_AGY_BRIDGE_TOKEN: "t" },
+    env: { ...process.env, OPENCODE_ACP_BRIDGE_URL: "http://127.0.0.1:1", OPENCODE_ACP_BRIDGE_TOKEN: "t" },
   })
   try {
     const reply = new Promise<string>((resolve) => child.stdout.once("data", (chunk) => resolve(String(chunk))))

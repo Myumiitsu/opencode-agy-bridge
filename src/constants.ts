@@ -1,3 +1,5 @@
+import type { AcpOptions } from "./acp/constants.ts"
+
 export const PLUGIN_ID = "opencode-agy-bridge"
 export const PROVIDER_ID = "agy-bridge"
 export const PROVIDER_NAME = "AGY Bridge"
@@ -5,15 +7,16 @@ export const PROVIDER_PACKAGE = "opencode-agy-bridge"
 export const METHOD_ID = "agy-login"
 export const CATALOG_KEY = "catalog"
 
-export const REQUEST_KIND_HEADER = "x-agy-request-kind"
-export const SESSION_ID_HEADER = "x-agy-session-id"
-export const AGENT_HEADER = "x-agy-agent"
-export const MCP_SERVER_NAME = "opencode"
+export {
+  AGENT_HEADER,
+  EFFORT_ORDER,
+  MCP_SERVER_NAME,
+  REQUEST_KIND_HEADER,
+  SESSION_ID_HEADER,
+  type EffortLevel,
+} from "./acp/constants.ts"
 
-export const EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max"] as const
-export type EffortLevel = (typeof EFFORT_ORDER)[number]
-
-export interface AgyPluginOptions {
+export interface AgyPluginOptions extends AcpOptions {
   /** Optional explicit path to the local `agy` CLI binary. */
   readonly agyPath?: string
   /** Optional custom HOME directory for `agy` (defaults to process.env.HOME). */
@@ -24,10 +27,6 @@ export interface AgyPluginOptions {
   readonly disableTelemetry?: boolean
   /** Optional extra CLI flags appended to `agy acp`. */
   readonly extraArgs?: readonly string[]
-  /** Idle timeout in ms before retiring an inactive `agy acp` session worker (default: 10 min). */
-  readonly idleTimeoutMs?: number
-  /** Time allowed for `agy acp` to start a session before the request fails (default: 60 s). */
-  readonly startTimeoutMs?: number
 }
 
 export function readPluginOptions(raw: Record<string, unknown> | undefined): AgyPluginOptions {

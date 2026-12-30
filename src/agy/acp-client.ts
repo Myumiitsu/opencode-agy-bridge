@@ -44,6 +44,8 @@ export interface AgyToolCall {
   readonly id: string
   readonly name: string
   readonly args: Record<string, unknown>
+  /** `agy`'s ID for the calling conversation, and for the one that started it. */
+  readonly conversations?: readonly string[]
 }
 
 export interface AcpClientHost {
@@ -97,6 +99,7 @@ export class AgyAcpClient {
   private resumedSession = false
   private currentModelKey: string | undefined
   private onUpdate: ((event: AcpUpdateEvent) => void) | undefined
+  private lines: readline.Interface | undefined
   private stderrTail = ""
   private closed = false
 
@@ -150,6 +153,9 @@ export class AgyAcpClient {
 
     const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity })
     rl.on("line", (line) => this.handleLine(line))
+    this.lines = rl
+    // "close" rather than "exit", so replies still in the pipe are read first.
+    child.once("close", () => rl.close())
 
     // Always drain stderr into a small ring buffer so the child process can never block on a full pipe.
     child.stderr.on("data", (chunk: Buffer | string) => {
@@ -303,6 +309,7 @@ export class AgyAcpClient {
     }
 
     await new Promise<void>((resolve) => {
+      let killTimer: ReturnType<typeof setTimeout> | undefined
       if (hasExited(child)) {
         resolve()
         return
@@ -313,7 +320,7 @@ export class AgyAcpClient {
         } catch {
           // ignore
         }
-        const killTimer = setTimeout(() => {
+        killTimer = setTimeout(() => {
           try {
             child.kill("SIGKILL")
           } catch {
@@ -326,9 +333,12 @@ export class AgyAcpClient {
       timer.unref?.()
       child.once("exit", () => {
         clearTimeout(timer)
+        clearTimeout(killTimer)
         resolve()
       })
     })
+    this.lines?.close()
+    this.lines = undefined
   }
 
   private send(payload: Record<string, unknown>): void {

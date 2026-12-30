@@ -14,6 +14,7 @@ import {
   formatToolCatalogChanges,
   OpenCodeToolBridge,
   toBridgeToolName,
+  toolCatalogHashes,
   type BridgedToolCallEvent,
 } from "./tool-bridge.ts"
 import { MAX_INLINE_RESULT_BYTES } from "./tool-output.ts"
@@ -40,6 +41,8 @@ export interface SessionHost {
   readonly authorize?: Authorize
   /** The prompt of an OpenCode agent such as `explore` or one the user defined, if it has one. */
   readonly agentPrompt?: (agent: string) => Promise<string | undefined>
+  /** `agy` reported the size of a model's context window. */
+  readonly onContextSize?: (modelId: string, size: number) => void
 }
 
 export interface SessionRunRequest {
@@ -92,12 +95,14 @@ interface WorkerEntry {
   pendingStepUsage: AcpUsage | undefined
   /** Last measured context size, for steps that get no usage event of their own. */
   lastContextUsed: number | undefined
+  /** The model of the current turn. */
+  modelId: string
   queuedToolCalls: BridgedToolCallEvent[]
   toolBatchTimer: ReturnType<typeof setTimeout> | undefined
   idleTimer: ReturnType<typeof setTimeout> | undefined
   initializedWithPrompt: boolean
   lastToolCatalogSignature: string
-  lastTools: readonly LanguageModelV3FunctionTool[]
+  lastToolHashes: Readonly<Record<string, string>>
   /** Size of the history in OpenCode's previous request. */
   lastHistoryChars: number
   /** History OpenCode has since pruned or compressed, but which `agy` still holds. */
@@ -128,8 +133,8 @@ const REBUILD_STALE_CHARS = 40_000
 const REBUILD_STALE_RATIO = 0.2
 
 /** Limits for replaying older tool activity. The newest tool results are always replayed in full. */
-const REPLAY_TOOL_INPUT_CHARS = 2_000
-const REPLAY_TOOL_RESULT_CHARS = 8_000
+const REPLAY_TOOL_INPUT_BYTES = 2_000
+const REPLAY_TOOL_RESULT_BYTES = 8_000
 /** `agy acp` truncates a single `<USER_REQUEST>` past 64 KiB, which clips the latest user message at the end. */
 const MAX_INITIAL_PROMPT_BYTES = 60_000
 
@@ -215,6 +220,7 @@ export class AgySessionManager {
     this.trackProgress(request.sessionID, worker, request)
 
     this.clearIdleTimer(worker)
+    worker.modelId = request.modelId
     worker.steered = false
     worker.bridge.setTools(request.tools)
     await this.writeInstructions(worker, request)
@@ -232,6 +238,7 @@ export class AgySessionManager {
         worker = await this.openWorker(request.sessionID, binary, request)
         worker.lastHistoryChars = historyChars
         this.trackProgress(request.sessionID, worker, request)
+        worker.modelId = request.modelId
         await this.writeInstructions(worker, request)
       }
     } else if (canResume && !needsRebuild) {
@@ -246,10 +253,16 @@ export class AgySessionManager {
       return
     }
 
-    await worker.client.ensureModel(agyModelId, effort)
+    try {
+      await worker.client.ensureModel(agyModelId, effort)
+    } catch (error) {
+      // No turn will start to schedule the idle timeout.
+      this.releaseIdle(request.sessionID, worker)
+      throw error
+    }
     const toolSig = computeToolCatalogSignature(request.tools)
     const toolsChanged = worker.initializedWithPrompt && toolSig !== worker.lastToolCatalogSignature
-    const changes = toolsChanged ? formatToolCatalogChanges(worker.lastTools, request.tools) : ""
+    const changes = toolsChanged ? formatToolCatalogChanges(worker.lastToolHashes, request.tools) : ""
     const notice = changes ? `The tools of the \`opencode\` MCP server changed. Call new ones with \`call_mcp_tool\`.\n${changes}` : ""
     const unseen = worker.unseen
     worker.unseen = undefined
@@ -263,7 +276,7 @@ export class AgySessionManager {
     if (!mediaPrompt) {
       worker.initializedWithPrompt = true
       worker.lastToolCatalogSignature = toolSig
-      worker.lastTools = request.tools
+      worker.lastToolHashes = toolCatalogHashes(request.tools)
     }
 
     await this.runStep(worker, request.emit, request.signal, () => {
@@ -303,6 +316,7 @@ export class AgySessionManager {
             worker!.activeStep = undefined
             step.reject(err)
           }
+          this.releaseIdle(request.sessionID!, worker!)
         },
       )
     })
@@ -414,6 +428,7 @@ export class AgySessionManager {
       worker.unseen = unseen
       worker.initializedWithPrompt = true
       worker.lastToolCatalogSignature = record.toolSignature
+      worker.lastToolHashes = record.tools ?? {}
       worker.lastHistoryChars = historyChars
       worker.staleHistoryChars = staleChars
     }
@@ -431,6 +446,7 @@ export class AgySessionManager {
         historyChars: worker.lastHistoryChars,
         staleHistoryChars: worker.staleHistoryChars,
         toolSignature: worker.lastToolCatalogSignature,
+        tools: worker.lastToolHashes,
       })
     }
   }
@@ -469,12 +485,13 @@ export class AgySessionManager {
       cumulativeTurnUsage: undefined,
       pendingStepUsage: undefined,
       lastContextUsed: undefined,
+      modelId: "",
       queuedToolCalls: [],
       toolBatchTimer: undefined,
       idleTimer: undefined,
       initializedWithPrompt: false,
       lastToolCatalogSignature: "",
-      lastTools: [],
+      lastToolHashes: {},
       lastHistoryChars: 0,
       staleHistoryChars: 0,
       lastReceived: undefined,
@@ -485,6 +502,7 @@ export class AgySessionManager {
     client.setUpdateHandler((event) => {
       if (event.type === "usage") {
         if (event.usage.contextUsed) worker.lastContextUsed = event.usage.contextUsed
+        if (event.usage.contextSize) this.host.onContextSize?.(worker.modelId, event.usage.contextSize)
         const delta = diffTurnUsage(worker.cumulativeTurnUsage, event.usage)
         worker.cumulativeTurnUsage = mergeAcpUsage(worker.cumulativeTurnUsage, event.usage)
         if (!delta) return
@@ -554,7 +572,15 @@ export class AgySessionManager {
     const { signal } = worker.checks
     if (worker.cancelled) return refused
     if (!this.host.authorize) return { decision: "deny", reason: "OpenCode's permissions are not available." }
-    const verdict = await this.host.authorize({ sessionID, callId: call.id, name: call.name, args: call.args, signal })
+    const verdict = await this.host.authorize({
+      sessionID,
+      callId: call.id,
+      name: call.name,
+      args: call.args,
+      signal,
+      // The hook names the calling conversation, which for a subagent is not the session's own.
+      conversations: [...(call.conversations ?? []), worker.client.agySessionId ?? ""].filter(Boolean),
+    })
     if (signal.aborted) return refused
     if (verdict.decision === "allow") worker.allowed.add(call.id)
     else if (verdict.stop) {
@@ -746,6 +772,7 @@ export class AgySessionManager {
     let latestUsage: AcpUsage | undefined
     client.setUpdateHandler((event) => {
       if (event.type === "usage") {
+        if (event.usage.contextSize) this.host.onContextSize?.(request.modelId, event.usage.contextSize)
         latestUsage = mergeAcpUsage(latestUsage, event.usage)
         return
       }
@@ -772,6 +799,12 @@ export class AgySessionManager {
       clearTimeout(worker.idleTimer)
       worker.idleTimer = undefined
     }
+  }
+
+  /** After a failure: a live worker waits out the idle timeout, a dead one is removed now. */
+  private releaseIdle(sessionID: string, worker: WorkerEntry): void {
+    if (worker.client.isAlive) this.scheduleIdle(sessionID, worker)
+    else if (this.workers.get(sessionID) === worker) void this.retire(sessionID)
   }
 
   private scheduleIdle(sessionID: string, worker: WorkerEntry): void {
@@ -889,11 +922,19 @@ export function shouldRebuildForStaleHistory(stale: number, currentChars: number
   return stale >= REBUILD_STALE_CHARS && stale >= (currentChars + stale) * REBUILD_STALE_RATIO
 }
 
-function truncateMiddle(text: string, limit: number): string {
-  if (text.length <= limit) return text
-  const head = Math.ceil(limit * 0.7)
-  const tail = limit - head
-  return `${text.slice(0, head)}\n[... ${text.length - limit} characters omitted from replay; run the tool again if needed ...]\n${text.slice(-tail)}`
+/** Shortens `text` to at most `limit` UTF-8 bytes, keeping its start and end. */
+export function truncateMiddle(text: string, limit: number): string {
+  const bytes = Buffer.from(text)
+  if (bytes.length <= limit) return text
+  const marker = (omitted: number) => `\n[... ${omitted} bytes omitted from replay; run the tool again if needed ...]\n`
+  const room = Math.max(0, limit - Buffer.byteLength(marker(bytes.length)))
+  const inside = (at: number) => (bytes[at]! & 0xc0) === 0x80
+  let head = Math.ceil(room * 0.7)
+  let tail = bytes.length - (room - head)
+  // Never cut a character in half.
+  while (head > 0 && inside(head)) head--
+  while (tail < bytes.length && inside(tail)) tail++
+  return `${bytes.toString("utf8", 0, head)}${marker(tail - head)}${bytes.toString("utf8", tail)}`
 }
 
 function mergeAcpUsage(prev: AcpUsage | undefined, next: AcpUsage | undefined): AcpUsage | undefined {
@@ -1093,11 +1134,11 @@ function renderHistoryBlocks(history: LanguageModelV3Prompt, maxBytes: number): 
       if (part.type === "text" && part.text) {
         entry.push({ type: "text", text: `Assistant:\n${part.text}` })
       } else if (part.type === "tool-call") {
-        const input = truncateMiddle(renderToolInput(part.input), REPLAY_TOOL_INPUT_CHARS)
+        const input = truncateMiddle(renderToolInput(part.input), REPLAY_TOOL_INPUT_BYTES)
         entry.push({ type: "text", text: `Tool called: ${toBridgeToolName(part.toolName)} (${part.toolCallId})\n${input}` })
       } else if (part.type === "tool-result") {
         const { text, isError } = renderToolOutput(part.output)
-        const body = index >= trailingToolStart ? text : truncateMiddle(text, REPLAY_TOOL_RESULT_CHARS)
+        const body = index >= trailingToolStart ? text : truncateMiddle(text, REPLAY_TOOL_RESULT_BYTES)
         entry.push({ type: "text", text: `Tool ${isError ? "error" : "result"} (${part.toolCallId}):\n${body}` })
       }
     }
@@ -1120,10 +1161,12 @@ function renderHistoryBlocks(history: LanguageModelV3Prompt, maxBytes: number): 
     }
     if (kept.length === 0 && maxBytes >= 512) {
       // Even the single newest history entry exceeds the budget; trim its text so the latest user message stays intact.
-      const perBlockLimit = Math.max(256, Math.floor((maxBytes - 128) / Math.max(1, entry.length)))
+      const perBlockLimit = Math.max(256, Math.floor((maxBytes - 128) / Math.max(1, entry.length)) - 2)
       const trimmedEntry = entry.map((block) =>
         block.type === "text" ? { type: "text" as const, text: truncateMiddle(block.text, perBlockLimit) } : block,
       )
+      // With very many blocks the minimum size per block adds up, so the oldest go.
+      while (trimmedEntry.length > 1 && textBlocksByteLength(trimmedEntry) > maxBytes - 128) trimmedEntry.shift()
       kept.push(trimmedEntry)
       omittedCount = i
       break

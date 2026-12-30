@@ -3,6 +3,7 @@ import { homedir, tmpdir } from "node:os"
 import { basename, dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import type { LanguageModelV3FunctionTool, LanguageModelV3Prompt } from "@ai-sdk/provider"
+import { realPath } from "../permissions.ts"
 
 const HOOK_PATH = fileURLToPath(new URL("../../bin/agy-permission-hook.mjs", import.meta.url))
 /** Permission questions wait for the user, so the hook may run for a day. */
@@ -21,14 +22,16 @@ export function systemText(prompt: LanguageModelV3Prompt): string {
 /** `agy` reads `AGENTS.md` and `GEMINI.md` itself, from the working folder up to the repository root. */
 function isReadByAgy(path: string, cwd: string): boolean {
   if (!["AGENTS.md", "GEMINI.md"].includes(basename(path))) return false
-  let dir = resolve(cwd)
+  // Compare real folders, so that for example `/var` and `/private/var` count as one.
+  const folder = realPath(dirname(path))
+  let dir = realPath(resolve(cwd))
   const chain = [dir]
   while (!existsSync(join(dir, ".git"))) {
     const parent = dirname(dir)
-    if (parent === dir) return dirname(path) === resolve(cwd)
+    if (parent === dir) return folder === chain[0]
     chain.push((dir = parent))
   }
-  return chain.includes(dirname(path))
+  return chain.includes(folder)
 }
 
 /** The user's instruction files that OpenCode loaded and `agy` would not find on its own. */

@@ -30,6 +30,15 @@ export function isOpenCodeTool(name: string | undefined, args: Record<string, un
 
 const str = (value: unknown): string => (typeof value === "string" ? value : "")
 
+/** The replacements an `edit_file` call asks for: one, or several in `Edits`. */
+export function editsOf(args: Record<string, unknown>): Array<{ readonly target: string; readonly replacement: string }> {
+  const list = Array.isArray(args.Edits) && args.Edits.length > 0 ? args.Edits : [args]
+  return list.map((item: { Target?: unknown; Replacement?: unknown } | null) => ({
+    target: str(item?.Target),
+    replacement: str(item?.Replacement),
+  }))
+}
+
 /** Gives `agy`'s common tools the names and fields OpenCode's interface knows how to draw. */
 export function toOpenCodeDisplay(
   name: string,
@@ -49,12 +58,21 @@ export function toOpenCodeDisplay(
       }
     }
     case "write_file":
-      return { toolName: "write", input: { path: str(args.Path), content: str(args.Content) } }
-    case "edit_file":
+      // An append is drawn as an edit that only adds, not as the whole file's new content.
+      return args.Append === true
+        ? { toolName: "edit", input: { path: str(args.Path), oldString: "", newString: str(args.Content) } }
+        : { toolName: "write", input: { path: str(args.Path), content: str(args.Content) } }
+    case "edit_file": {
+      const edits = editsOf(args)
       return {
         toolName: "edit",
-        input: { path: str(args.Path), oldString: str(args.Target), newString: str(args.Replacement) },
+        input: {
+          path: str(args.Path),
+          oldString: edits.map((edit) => edit.target).join("\n…\n"),
+          newString: edits.map((edit) => edit.replacement).join("\n…\n"),
+        },
       }
+    }
     case "run_command":
       return { toolName: "shell", input: { command: str(args.CommandLine) } }
     case "search_web":

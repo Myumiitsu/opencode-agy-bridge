@@ -244,6 +244,6 @@ test("refusals tell a rule from a user who declined", async () => {
   const verdict = (error: unknown) => createAuthorizer(context(error) as never)(check)
   const rule = await verdict(Object.assign(new Error("Permission denied: read"), { _tag: "Tool.Error" }))
   assert.ok(rule.decision === "deny" && !rule.stop && rule.reason.includes("do not try another way"))
-  const declined = await verdict(new Error("rejected"))
-  assert.ok(declined.decision === "deny" && declined.stop)
+  const declined = await verdict(Object.assign(new Error(""), { _tag: "Permission.DeclinedError" }))
+  assert.ok(declined.decision === "deny" && declined.stop && declined.reason === "The user declined this tool call.")
 })

@@ -49,6 +49,8 @@ function toOpenCodeModel(model: CatalogModel): Model.Info {
 export interface ProviderController {
   readonly applyStatus: (status: AgyStatus) => Promise<void>
   readonly hasCachedModels: () => boolean
+  /** Records the context window `agy` reported, so OpenCode's context meter is right. */
+  readonly observeContextSize: (modelId: string, size: number) => Promise<void>
 }
 
 export async function registerProvider(
@@ -73,20 +75,43 @@ export async function registerProvider(
     })
   })
 
+  const save = async (next: CatalogData) => {
+    current.catalog = next
+    // JSON round-trip yields a plain, storage-safe value (drops undefined optional fields).
+    await ctx.storage.set(CATALOG_KEY, JSON.parse(JSON.stringify(next)))
+    await ctx.provider.reload()
+  }
+  // One change at a time, so a model refresh and a new context size cannot undo each other.
+  let queue: Promise<unknown> = Promise.resolve()
+  const inTurn = (change: () => Promise<void>): Promise<void> => {
+    const done = queue.then(change)
+    queue = done.catch(() => {})
+    return done
+  }
+
   return {
     hasCachedModels: () => current.catalog.models.length > 0,
-    async applyStatus(status: AgyStatus) {
-      if (status.type !== "ready") return
-      const stored = parseStoredCatalog(await ctx.storage.get(CATALOG_KEY))
-      const merged = mergeCatalogModels(status.models, stored.models)
-      sessions.setCatalog(merged, status.binaryPath)
+    applyStatus: (status: AgyStatus) =>
+      inTurn(async () => {
+        if (status.type !== "ready") return
+        const stored = parseStoredCatalog(await ctx.storage.get(CATALOG_KEY))
+        const merged = mergeCatalogModels(status.models, stored.models)
+        sessions.setCatalog(merged, status.binaryPath)
 
-      const next: CatalogData = { models: merged }
-      if (JSON.stringify(next) === JSON.stringify(current.catalog)) return
-      current.catalog = next
-      // JSON round-trip yields a plain, storage-safe value (drops undefined optional fields).
-      await ctx.storage.set(CATALOG_KEY, JSON.parse(JSON.stringify(next)))
-      await ctx.provider.reload()
+        const next: CatalogData = { models: merged }
+        if (JSON.stringify(next) === JSON.stringify(current.catalog)) return
+        await save(next)
+      }),
+    observeContextSize: (modelId: string, size: number) => {
+      const known = (model: CatalogModel) => model.id !== modelId || model.contextWindow === size
+      // Usage arrives many times a turn, and almost always with a size already recorded.
+      if (current.catalog.models.every(known)) return Promise.resolve()
+      return inTurn(async () => {
+        if (current.catalog.models.every(known)) return
+        const models = current.catalog.models.map((model) => (known(model) ? model : { ...model, contextWindow: size }))
+        sessions.setCatalog(models)
+        await save({ models })
+      })
     },
   }
 }

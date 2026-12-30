@@ -14,7 +14,7 @@ import {
   type AgySessionManager,
   type SessionRunRequest,
 } from "../src/agy/sessions.ts"
-import { computeToolCatalogSignature, formatToolCatalogChanges, formatToolCatalogForPrompt } from "../src/agy/tool-bridge.ts"
+import { computeToolCatalogSignature, formatToolCatalogChanges, formatToolCatalogForPrompt, toolCatalogHashes } from "../src/agy/tool-bridge.ts"
 
 test("AgyLanguageModel streams reasoning, text, tool-call, usage, and finish parts in v3 format", async () => {
   const fakeSessions = {
@@ -306,7 +306,7 @@ test("tool catalog updates send only the tools that changed", () => {
   })
   const before = [tool("read", "path"), tool("grep", "pattern"), tool("glob", "pattern")]
   const after = [tool("read", "path"), tool("grep", "query"), tool("write", "path")]
-  const text = formatToolCatalogChanges(before, after)
+  const text = formatToolCatalogChanges(toolCatalogHashes(before), after)
   assert.match(text, /`grep\(query: string\)`/)
   assert.match(text, /`write\(path: string\)`/)
   assert.match(text, /No longer available: `glob`/)
@@ -337,7 +337,7 @@ test("history replay keeps tool activity, trims old results and leaves the newes
   const text = blocks[0]?.type === "text" ? blocks[0].text : ""
   assert.match(text, /User:\n\nFix it/)
   assert.match(text, /Tool called: read \(old\)\n\{"path":"old\.ts"\}/)
-  assert.match(text, /12000 characters omitted from replay/)
+  assert.match(text, /120\d\d bytes omitted from replay/)
   assert.ok(text.includes(newest))
   assert.match(text, /Continue the user's latest request/)
 })

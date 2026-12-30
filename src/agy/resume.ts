@@ -11,6 +11,8 @@ export interface ResumeRecord {
   readonly historyChars: number
   readonly staleHistoryChars: number
   readonly toolSignature: string
+  /** Hashes of the tools `agy` last heard about, by name. Missing in older records. */
+  readonly tools?: Readonly<Record<string, string>>
 }
 
 /** The part of OpenCode's plugin storage used here. */

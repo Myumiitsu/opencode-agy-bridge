@@ -90,15 +90,22 @@ export function formatToolCatalogForPrompt(tools: readonly LanguageModelV3Functi
   return [...toolCatalogLines(tools).values()].join("\n")
 }
 
+/** Each tool's name with a hash of how it is described, small enough to save with a conversation. */
+export function toolCatalogHashes(tools: readonly LanguageModelV3FunctionTool[]): Record<string, string> {
+  return Object.fromEntries(
+    [...toolCatalogLines(tools)].map(([name, line]) => [name, createHash("sha256").update(line).digest("hex").slice(0, 16)]),
+  )
+}
+
 /** Renders only what differs from the catalog the worker already holds in its context. */
 export function formatToolCatalogChanges(
-  previous: readonly LanguageModelV3FunctionTool[],
+  previous: Readonly<Record<string, string>>,
   next: readonly LanguageModelV3FunctionTool[],
 ): string {
-  const before = toolCatalogLines(previous)
   const after = toolCatalogLines(next)
-  const changed = [...after].filter(([name, line]) => before.get(name) !== line).map(([, line]) => line)
-  const removed = [...before.keys()].filter((name) => !after.has(name))
+  const hashes = toolCatalogHashes(next)
+  const changed = [...after].filter(([name]) => previous[name] !== hashes[name]).map(([, line]) => line)
+  const removed = Object.keys(previous).filter((name) => !after.has(name))
   const sections: string[] = []
   if (changed.length > 0) sections.push(`Added or changed:\n${changed.join("\n")}`)
   if (removed.length > 0) sections.push(`No longer available: ${removed.map((name) => `\`${name}\``).join(", ")}`)
@@ -307,7 +314,8 @@ export class OpenCodeToolBridge {
       let verdict: Verdict = { decision: "deny", reason: "OpenCode could not check this tool call." }
       try {
         if (this.onPermission && call.id && call.name) {
-          verdict = await this.onPermission({ id: call.id, name: call.name, args: call.args ?? {} })
+          const conversations = [body.conversationId, body.rootConversationId].filter((id) => typeof id === "string")
+          verdict = await this.onPermission({ id: call.id, name: call.name, args: call.args ?? {}, conversations })
         }
       } catch {
         // Keep the refusal: an unchecked call must not run.

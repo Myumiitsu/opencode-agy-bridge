@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Stand-in for `agy acp`: "please read" calls OpenCode's `grep` tool and waits; "native {json}" runs
 // the listed tools of its own, asking the permission hook first; anything else is answered.
-// "please hang" waits for a cancel and "please crash" exits. FAKE_AGY_START fails the startup
+// "please hang" waits for a cancel, "please crash" exits, "please reject" fails the turn and
+// "please measure" reports a context size. FAKE_AGY_MODEL=fail refuses the model. FAKE_AGY_START fails the startup
 // and FAKE_AGY_RESUME=fail makes saved sessions unreadable.
 import { execFile } from "node:child_process"
 import { appendFileSync, readdirSync, readFileSync } from "node:fs"
@@ -21,7 +22,7 @@ function runHook(toolCall) {
   const { command } = hooks["opencode-permissions"].PreToolUse[0].hooks[0]
   return new Promise((resolve) => {
     const child = execFile("sh", ["-c", command], (_error, stdout) => resolve(JSON.parse(stdout)))
-    child.stdin.end(JSON.stringify({ toolCall }))
+    child.stdin.end(JSON.stringify({ toolCall, conversationId: "conv-1", rootConversationId: "root-1" }))
   })
 }
 
@@ -76,6 +77,9 @@ readline.createInterface({ input: process.stdin }).on("line", async (line) => {
     turn = undefined
     return
   }
+  if (method === "session/set_model" && process.env.FAKE_AGY_MODEL === "fail") {
+    return send({ id, error: { code: -32603, message: "Unknown model" } })
+  }
   if (method !== "session/prompt") return send({ id, result: {} })
 
   const rules = readdirSync(join(dir, ".agents", "rules")).map((name) => readFileSync(join(dir, ".agents", "rules", name), "utf8"))
@@ -83,6 +87,8 @@ readline.createInterface({ input: process.stdin }).on("line", async (line) => {
   turn = id
   const text = params.prompt.map((block) => block.text ?? "").join("\n")
   const native = /native (\[.*\])/.exec(text)
+  if (text.includes("please reject")) return send({ id, error: { code: -32603, message: "Model overloaded" } })
+  if (text.includes("please measure")) update({ sessionUpdate: "usage_update", used: 10, size: 200000 })
   const running = native && Promise.all(JSON.parse(native[1]).map(runNative))
   if (text.includes("please read")) {
     await fetch(`${bridge.OPENCODE_AGY_BRIDGE_URL}/tools/call`, {

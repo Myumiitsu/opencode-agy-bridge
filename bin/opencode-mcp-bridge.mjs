@@ -4,9 +4,11 @@
  * Proxies `tools/list` and `tools/call` over localhost HTTP to the OpenCode AGY Bridge plugin,
  * so OpenCode itself enforces permissions and executes all workspace + user MCP tools.
  */
+import { readFileSync } from "node:fs"
 import http from "node:http"
 import readline from "node:readline"
 
+const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"))
 const BRIDGE_URL = process.env.OPENCODE_AGY_BRIDGE_URL
 const BRIDGE_TOKEN = process.env.OPENCODE_AGY_BRIDGE_TOKEN
 
@@ -76,7 +78,7 @@ async function handleRequest(msg) {
         result: {
           protocolVersion: params?.protocolVersion ?? "2024-11-05",
           capabilities: { tools: {} },
-          serverInfo: { name: "opencode", version: "0.2.0" },
+          serverInfo: { name: "opencode", version },
         },
       })
       return

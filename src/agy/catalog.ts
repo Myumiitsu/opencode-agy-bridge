@@ -33,9 +33,11 @@ export type AgyStatus =
   | { readonly type: "failed"; readonly message: string }
   | { readonly type: "ready"; readonly binaryPath: string; readonly models: readonly CatalogModel[] }
 
-const MODEL_KEY_RE = /^((?:gemini|claude)-[a-z0-9]+(?:-[a-z0-9]+)*)-(low|medium|high|xhigh|max)$/
+const MODEL_KEY_RE = /^([a-z0-9]+(?:[._-][a-z0-9]+)*)-(low|medium|high|xhigh|max)$/
 /** Models such as the orchestrators have no effort suffix. */
-const PLAIN_MODEL_KEY_RE = /^(?:gemini|claude)-[a-z0-9]+(?:-[a-z0-9]+)*$/
+const PLAIN_MODEL_KEY_RE = /^[a-z0-9]+(?:[._-][a-z0-9]+)*$/
+/** A line without a label is only believed for these families; it could be any message otherwise. */
+const KNOWN_FAMILY_RE = /^(?:gemini|claude)-/
 const LABEL_EFFORT_RE = /^(.+?)\s*\(([A-Za-z]+)\)$/
 
 const GEMINI_SHORT_LABELS: Readonly<Record<string, string>> = {
@@ -82,7 +84,7 @@ export function parseAgyModelsOutput(output: string): CatalogModel[] {
     }
   >()
 
-  const plain: CatalogModel[] = []
+  const plain = new Map<string, CatalogModel>()
 
   for (const rawLine of output.split(/\r?\n/)) {
     const line = rawLine.trim()
@@ -91,11 +93,13 @@ export function parseAgyModelsOutput(output: string): CatalogModel[] {
     const key = (tabIndex === -1 ? line : line.slice(0, tabIndex)).trim()
     const label = (tabIndex === -1 ? "" : line.slice(tabIndex + 1)).trim()
     if (!key || key.length > 96) continue
+    if (tabIndex === -1 && !KNOWN_FAMILY_RE.test(key)) continue
 
     const match = MODEL_KEY_RE.exec(key)
     if (!match) {
-      if (PLAIN_MODEL_KEY_RE.test(key)) {
-        plain.push({ id: key, name: label || key, efforts: [], defaultEffort: "medium", agyModelIds: { medium: key } })
+      // Model IDs have a separator or a version number; stray words have neither.
+      if (PLAIN_MODEL_KEY_RE.test(key) && /[._\d-]/.test(key)) {
+        plain.set(key, { id: key, name: label || key, efforts: [], defaultEffort: "medium", agyModelIds: { medium: key } })
       }
       continue
     }
@@ -132,7 +136,7 @@ export function parseAgyModelsOutput(output: string): CatalogModel[] {
       agyModelIds: entry.agyModelIds,
     })
   }
-  return [...models, ...plain.filter((model) => !grouped.has(model.id))]
+  return [...models, ...[...plain.values()].filter((model) => !grouped.has(model.id))]
 }
 
 /**
@@ -243,5 +247,7 @@ export function resolveAgyModelId(
   }
 
   const chosenEffort = effort ?? "medium"
+  // Orchestrators have no effort variants, so their ID is already complete.
+  if (modelId.includes("orchestrator")) return { agyModelId: modelId, family: modelId, effort: chosenEffort }
   return { agyModelId: `${modelId}-${chosenEffort}`, family: modelId, effort: chosenEffort }
 }

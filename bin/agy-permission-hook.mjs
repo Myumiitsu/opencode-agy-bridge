@@ -38,8 +38,8 @@ function ask(endpoint, body) {
 try {
   const chunks = []
   for await (const chunk of process.stdin) chunks.push(chunk)
-  const { toolCall } = JSON.parse(Buffer.concat(chunks).toString("utf8"))
-  const result = await ask(JSON.parse(readFileSync(process.argv[2], "utf8")), JSON.stringify({ toolCall }))
+  const { toolCall, conversationId, rootConversationId } = JSON.parse(Buffer.concat(chunks).toString("utf8"))
+  const result = await ask(JSON.parse(readFileSync(process.argv[2], "utf8")), JSON.stringify({ toolCall, conversationId, rootConversationId }))
   answer(result.decision === "allow" ? "allow" : "deny", result.reason)
 } catch (error) {
   answer("deny", `OpenCode could not check this tool call: ${error instanceof Error ? error.message : String(error)}`)

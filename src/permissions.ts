@@ -2,6 +2,9 @@ import { existsSync, readFileSync, realpathSync } from "node:fs"
 import { homedir } from "node:os"
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path"
 import type { Plugin } from "@opencode/plugin"
+import { buildAgyEnv } from "./agy/binary.ts"
+import { editsOf } from "./agy/native-tools.ts"
+import { PLUGIN_ID, type AgyPluginOptions } from "./constants.ts"
 
 export interface ToolCheck {
   readonly sessionID: string
@@ -9,6 +12,8 @@ export interface ToolCheck {
   readonly name: string
   readonly args: Record<string, unknown>
   readonly signal: AbortSignal
+  /** The `agy` conversations making the call, whose working folders are its own. */
+  readonly conversations?: readonly string[]
 }
 
 export type Verdict =
@@ -26,7 +31,7 @@ export interface PermissionQuestion {
 }
 
 /** Resolves symlinks for paths that may not exist yet, so a link cannot hide where a file really is. */
-function realPath(path: string): string {
+export function realPath(path: string): string {
   if (existsSync(path)) return realpathSync(path)
   const parent = dirname(path)
   return parent === path ? path : join(realPath(parent), basename(path))
@@ -39,29 +44,100 @@ function isInside(parent: string, path: string): boolean {
 
 const slashes = (path: string) => path.replaceAll("\\", "/")
 
-/** Splits a command line at `&&`, `||`, `;`, `|`, `&` and newlines outside quotes. */
+/** Words that introduce a command without being one. */
+const SHELL_KEYWORDS = /^(?:(?:\{|\}|!|then|do|else|elif|if|while|until|time|fi|done|esac)(?:\s+|$))+/
+/** Leading `NAME=value` words, which set the environment of the command that follows. */
+const ASSIGNMENTS =
+  /^(?:[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=(?:'[^']*'|"(?:\\.|[^"\\])*"|\$\((?:[^()]|\([^()]*\))*\)|`[^`]*`|\\.|[^\s'"`\\()])*(?:\s+|$))+/
+/** A command name that can safely stand for "this program with any arguments". */
+const PLAIN_WORD = /^[\w./~+:@-]+$/
+
+/**
+ * Lists the commands in a command line: those joined by `&&`, `||`, `;`, `|`, `&` and newlines, and
+ * those inside `$(...)`, backticks and `(...)`.
+ */
 export function splitCommands(line: string): string[] {
   const parts: string[] = []
+  scanCommands(line, 0, "", parts)
+  return parts
+}
+
+/** Reads from `start` to the unmatched `close` and returns its position. */
+function scanCommands(line: string, start: number, close: string, parts: string[], arithmetic = false): number {
   let current = ""
   let quote = ""
-  for (let i = 0; i < line.length; i++) {
+  const push = () => {
+    const part = current.trim().replace(SHELL_KEYWORDS, "")
+    if (part && !arithmetic) parts.push(part)
+    current = ""
+  }
+  /** Reads a nested list and keeps its text in the command around it. */
+  const nested = (from: number, length: number, end: string, isArithmetic = false) => {
+    let stop = scanCommands(line, from + length, end, parts, isArithmetic)
+    if (isArithmetic && line[stop + 1] === ")") stop++
+    current += line.slice(from, stop + 1)
+    return stop
+  }
+  let i = start
+  for (; i < line.length; i++) {
     const char = line[i]!
     if (char === "\\" && quote !== "'") {
       current += char + (line[++i] ?? "")
       continue
     }
+    // Substitutions run inside double quotes too.
+    if (quote !== "'") {
+      if (char === "$" && line[i + 1] === "(") {
+        i = line[i + 2] === "(" ? nested(i, 3, ")", true) : nested(i, 2, ")")
+        continue
+      }
+      if (char === "`") {
+        if (close === "`" && !quote) break
+        i = nested(i, 1, "`")
+        continue
+      }
+    }
     if (quote) {
       if (char === quote) quote = ""
     } else if (char === "'" || char === '"') {
       quote = char
-    } else if (/[;|\n]/.test(char) || (char === "&" && line[i + 1] !== ">" && !/[<>]$/.test(current))) {
-      parts.push(current)
-      current = ""
+    } else if (char === close) {
+      break
+    } else if (char === "(") {
+      // A subshell of its own is only its contents; `<(...)` and the like belong to their command.
+      if (current.trim()) i = nested(i, 1, ")", arithmetic)
+      else i = scanCommands(line, i + 1, ")", parts, arithmetic)
+      continue
+    } else if (/[;|\n)]/.test(char) || (char === "&" && line[i + 1] !== ">" && !/[<>]$/.test(current))) {
+      push()
       continue
     }
     current += char
   }
-  return [...parts, current].map((part) => part.trim()).filter(Boolean)
+  push()
+  return i
+}
+
+/** The permission question for a command line. */
+function shellQuestion(command: string): PermissionQuestion {
+  const parts = splitCommands(command)
+  const bare = parts.map((part) => part.replace(ASSIGNMENTS, ""))
+  const save = parts.flatMap((part, i) => {
+    const word = bare[i]!.split(/\s+/)[0]!
+    // Anything that runs something else, or is no plain command, is only remembered exactly as written.
+    if (!PLAIN_WORD.test(word) || /[`()]/.test(part)) return [part]
+    return bare[i] === part ? [`${word} *`] : [part, `${word} *`]
+  })
+  const covered = save.some((rule) =>
+    rule.endsWith(" *") ? command === rule.slice(0, -2) || command.startsWith(rule.slice(0, -1)) : rule === command,
+  )
+  return {
+    action: "shell",
+    // The whole line is checked too, for rules that name one and for anything the split misses.
+    resources: [...new Set([...parts, ...bare, command].filter(Boolean))],
+    save: [...new Set(covered ? save : [...save, command])],
+    metadata: { command },
+  }
 }
 
 /** What to ask OpenCode before `agy` runs one of its own tools. An empty list means nothing to ask. */
@@ -70,6 +146,7 @@ export function questionsFor(
   args: Record<string, unknown>,
   cwd: string,
   home: string = homedir(),
+  conversations: readonly string[] = [],
 ): PermissionQuestion[] {
   switch (name) {
     case "read_file":
@@ -79,8 +156,12 @@ export function questionsFor(
       if (!raw) return [{ action: name === "read_file" ? "read" : "edit", resources: ["*"] }]
       const root = realPath(resolve(cwd))
       const path = realPath(resolve(cwd, raw.replace(/^file:\/\//, "")))
-      // `agy` keeps its plans, command logs and similar working files here.
-      if (isInside(realPath(join(home, ".gemini", "antigravity-cli", "brain")), path)) return []
+      // `agy` keeps its plans, command logs and similar working files here. It may read any of them,
+      // but only writes unasked in the folders of the conversation making the call.
+      const brain = realPath(join(home, ".gemini", "antigravity-cli", "brain"))
+      const own =
+        name === "read_file" ? [brain] : conversations.filter((id) => /^[\w-]+$/.test(id)).map((id) => join(brain, id))
+      if (own.some((folder) => isInside(folder, path))) return []
       const inside = isInside(root, path)
       const resource = inside ? slashes(relative(root, path)) || "." : slashes(path)
       const folder = slashes(join(dirname(path), "*"))
@@ -91,19 +172,8 @@ export function questionsFor(
         { action: "edit", resources: [resource], save: ["*"], metadata: { files: [previewEdit(name, args, path, resource)] } },
       ]
     }
-    case "run_command": {
-      const command = typeof args.CommandLine === "string" ? args.CommandLine : ""
-      const parts = splitCommands(command)
-      return [
-        {
-          action: "shell",
-          // The whole line is checked too, for rules that name one and for anything the split misses.
-          resources: [...new Set([...parts, command])],
-          save: parts.map((part) => `${part.split(/\s+/)[0]} *`),
-          metadata: { command },
-        },
-      ]
-    }
+    case "run_command":
+      return [shellQuestion(typeof args.CommandLine === "string" ? args.CommandLine : "")]
     case "search_web":
       return [{ action: "websearch", resources: [String(args.query ?? "*")], save: ["*"] }]
     case "invoke_subagent":
@@ -120,18 +190,38 @@ export function questionsFor(
 }
 
 function previewEdit(name: string, args: Record<string, unknown>, path: string, resource: string) {
-  const before = name === "edit_file" ? String(args.Target ?? "") : readOrEmpty(path)
-  const after = String((name === "edit_file" ? args.Replacement : args.Content) ?? "")
+  const current = readOrEmpty(path)
   const lines = (text: string, sign: string) => (text ? text.split("\n").map((line) => sign + line) : [])
-  const [removed, added] = [lines(before, "-"), lines(after, "+")]
-  const patch = [
-    `--- ${resource}`,
-    `+++ ${resource}`,
-    `@@ -1,${removed.length} +1,${added.length} @@`,
-    ...removed,
-    ...added,
-  ].join("\n")
-  return { file: resource, patch, additions: added.length, deletions: removed.length, status: before ? "modified" : "added" }
+  const added = (text: string) => lines(text.replace(/\n$/, ""), "+")
+  let hunks: Array<{ start: number; removed: string[]; added: string[] }>
+  if (name === "edit_file") {
+    hunks = editsOf(args)
+      .map(({ target, replacement }) => {
+        const at = target ? current.indexOf(target) : -1
+        const start = at < 0 ? 1 : current.slice(0, at).split("\n").length
+        return { start, removed: lines(target, "-"), added: lines(replacement, "+") }
+      })
+      .sort((a, b) => a.start - b.start)
+  } else if (args.Append === true) {
+    const count = current ? current.replace(/\n$/, "").split("\n").length : 0
+    hunks = [{ start: count + 1, removed: [], added: added(String(args.Content ?? "")) }]
+  } else {
+    hunks = [{ start: 1, removed: lines(current, "-"), added: lines(String(args.Content ?? ""), "+") }]
+  }
+  let shift = 0
+  const body = hunks.flatMap((hunk) => {
+    const [before, after] = [hunk.removed.length, hunk.added.length]
+    const header = `@@ -${before ? hunk.start : hunk.start - 1},${before} +${hunk.start + shift},${after} @@`
+    shift += after - before
+    return [header, ...hunk.removed, ...hunk.added]
+  })
+  return {
+    file: resource,
+    patch: [`--- ${resource}`, `+++ ${resource}`, ...body].join("\n"),
+    additions: hunks.reduce((sum, hunk) => sum + hunk.added.length, 0),
+    deletions: hunks.reduce((sum, hunk) => sum + hunk.removed.length, 0),
+    status: current ? "modified" : "added",
+  }
 }
 
 function readOrEmpty(path: string): string {
@@ -143,8 +233,9 @@ function readOrEmpty(path: string): string {
 }
 
 /** Checks `agy`'s tool calls against OpenCode's permission rules, asking the user where they say so. */
-export function createAuthorizer(ctx: Plugin.Context): Authorize {
-  return async ({ sessionID, callId, name, args, signal }) => {
+export function createAuthorizer(ctx: Plugin.Context, options: AgyPluginOptions = {}): Authorize {
+  const home = buildAgyEnv(options).HOME ?? homedir()
+  return async ({ sessionID, callId, name, args, signal, conversations }) => {
     // A question nobody can answer any more must not stay on screen.
     const withdraw = async () => {
       const pending = await ctx.permission.list({ sessionID })
@@ -157,7 +248,7 @@ export function createAuthorizer(ctx: Plugin.Context): Authorize {
     const onAbort = () => void withdraw().catch(() => {})
     signal.addEventListener("abort", onAbort, { once: true })
     try {
-      for (const question of questionsFor(name, args, ctx.location.directory)) {
+      for (const question of questionsFor(name, args, ctx.location.directory, home, conversations)) {
         if (signal.aborted) return { decision: "deny", reason: "Stopped by the user.", stop: true }
         await ctx.permission.assert({ ...question, sessionID, metadata: { ...question.metadata, agyCall: callId } })
       }
@@ -170,7 +261,10 @@ export function createAuthorizer(ctx: Plugin.Context): Authorize {
   }
 }
 
-function toRefusal(error: unknown): Verdict {
+/** How `permission.assert` rejects when the user says no without feedback (seen on OpenCode 2.7.0). */
+const isDecline = (error: unknown) => (error as { _tag?: unknown } | undefined)?._tag === "Permission.DeclinedError"
+
+export function toRefusal(error: unknown): Verdict {
   // A deny rule, or a rejection with feedback, arrives as a Tool.Error with the reason to pass on.
   const tag = (error as { _tag?: unknown } | undefined)?._tag
   const message = error instanceof Error ? error.message : ""
@@ -181,5 +275,12 @@ function toRefusal(error: unknown): Verdict {
       reason: isRule ? `${message || "Permission denied"}. OpenCode's rules forbid this; do not try another way.` : message,
     }
   }
-  return { decision: "deny", reason: "The user declined this tool call.", stop: true }
+  if (isDecline(error)) return { decision: "deny", reason: "The user declined this tool call.", stop: true }
+  // Something broke. Refuse and end the reply all the same, but do not blame the user.
+  console.warn(`[${PLUGIN_ID}] permission check failed:`, error)
+  return {
+    decision: "deny",
+    reason: `OpenCode could not check this tool call: ${message || String(tag ?? error)}`,
+    stop: true,
+  }
 }

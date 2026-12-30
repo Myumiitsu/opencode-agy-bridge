@@ -5,15 +5,21 @@ import { AgySessionManager } from "./agy/sessions.ts"
 import { registerAISDK } from "./aisdk.ts"
 import { registerIntegration } from "./integration.ts"
 import { createAuthorizer } from "./permissions.ts"
-import { registerProvider } from "./provider.ts"
+import { registerProvider, type ProviderController } from "./provider.ts"
 
 export default Plugin.define({
   id: PLUGIN_ID,
   setup: async (ctx) => {
     const options = readPluginOptions(ctx.options as Record<string, unknown> | undefined)
+    let provider: ProviderController | undefined
     const sessions = new AgySessionManager(ctx.location.directory, options, {
       storage: ctx.storage,
-      authorize: createAuthorizer(ctx),
+      authorize: createAuthorizer(ctx, options),
+      onContextSize: (modelId, size) => {
+        void provider?.observeContextSize(modelId, size).catch((error) => {
+          console.warn(`[${PLUGIN_ID}] could not save the context size:`, error)
+        })
+      },
       agentPrompt: async (agent) => {
         const { data } = await ctx.agent.get({ agentID: agent })
         const rules = typeof data.instructions === "string" ? data.instructions : data.instructions?.selected
@@ -21,7 +27,7 @@ export default Plugin.define({
       },
     })
 
-    const provider = await registerProvider(ctx, sessions)
+    const registered = (provider = await registerProvider(ctx, sessions))
     const integration = await registerIntegration(ctx)
     await registerAISDK(ctx, sessions)
 
@@ -32,7 +38,7 @@ export default Plugin.define({
         const status = await probeAgyStatus(options)
         // Without a cached catalog there are no models to select, so say why.
         if ("message" in status) console.warn(`[${PLUGIN_ID}] ${status.message}`)
-        await provider.applyStatus(status)
+        await registered.applyStatus(status)
         await integration.reportStatus(status)
       })().finally(() => {
         refreshing = undefined
@@ -43,7 +49,7 @@ export default Plugin.define({
     // Read the models at startup so no /connect step is needed. Without a cached catalog, wait for
     // it: a one-shot `opencode run` would otherwise find no models.
     const refreshed = refresh().catch(() => {})
-    if (!provider.hasCachedModels()) await refreshed
+    if (!registered.hasCachedModels()) await refreshed
 
     const controller = new AbortController()
 

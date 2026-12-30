@@ -2,7 +2,7 @@
 # Installs AGY Bridge into OpenCode: checks the Antigravity CLI, signs in if needed, adds the plugin.
 set -eu
 
-PLUGIN="${AGY_BRIDGE_PLUGIN:-github:Myumiitsu/opencode-agy-bridge}"
+PLUGIN="${AGY_BRIDGE_PLUGIN:-github:Myumiitsu/opencode-antigravity-cli-acp}"
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }

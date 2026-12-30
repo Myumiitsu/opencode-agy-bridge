@@ -1,16 +1,16 @@
 {
-  "name": "opencode-agy-bridge",
+  "name": "opencode-antigravity-cli-acp",
   "version": "0.2.0",
-  "description": "Standalone OpenCode provider plugin that bridges the local Antigravity CLI (agy) into OpenCode via /connect and ACP.",
+  "description": "Use Google's Antigravity CLI (agy) in OpenCode through agy's own ACP interface. Unofficial.",
   "type": "module",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Myumiitsu/opencode-agy-bridge.git"
+    "url": "git+https://github.com/Myumiitsu/opencode-antigravity-cli-acp.git"
   },
-  "homepage": "https://github.com/Myumiitsu/opencode-agy-bridge#readme",
+  "homepage": "https://github.com/Myumiitsu/opencode-antigravity-cli-acp#readme",
   "bugs": {
-    "url": "https://github.com/Myumiitsu/opencode-agy-bridge/issues"
+    "url": "https://github.com/Myumiitsu/opencode-antigravity-cli-acp/issues"
   },
   "main": "./src/index.ts",
   "exports": {

@@ -1,4 +1,6 @@
-# opencode-agy-bridge
+# opencode-antigravity-cli-acp
+
+Unofficial; not made or endorsed by Google or OpenCode. Formerly `opencode-agy-bridge`. The provider is still shown as **AGY Bridge**.
 
 A standalone **OpenCode** provider plugin that adds **AGY Bridge** models to OpenCode's native `/models` picker—using the same V2 plugin architecture as OpenCode's built-in **Claude Agent** provider.
 
@@ -7,7 +9,7 @@ No forked OpenCode core and no separate background daemon. Antigravity (`agy`) s
 ## Quick install
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Myumiitsu/opencode-agy-bridge/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Myumiitsu/opencode-antigravity-cli-acp/main/install.sh | sh
 ```
 
 The [script](install.sh) finds OpenCode (including the copy inside OpenCode Desktop), checks that the Antigravity CLI `agy` is installed (offering Homebrew if it is not) and signed in, then adds the plugin. When it finishes, open `/models` and pick an **AGY Bridge** model. There is no key to paste and no restart. Running it again is safe.
@@ -15,10 +17,16 @@ The [script](install.sh) finds OpenCode (including the copy inside OpenCode Desk
 With `agy` already signed in, this one command does the same:
 
 ```bash
-opencode plugin add github:Myumiitsu/opencode-agy-bridge
+opencode plugin add github:Myumiitsu/opencode-antigravity-cli-acp
 ```
 
-> Do not install `opencode-agy-bridge` from npm: that name belongs to an unrelated project.
+Or from npm:
+
+```bash
+opencode plugin add opencode-antigravity-cli-acp
+```
+
+> The npm package `opencode-agy-bridge` is an unrelated project.
 
 ## How it works
 
@@ -42,7 +50,7 @@ What the plugin does to stay within them (terms as read on 2026-12-29):
 - It runs your own unmodified `agy`, only through the documented `agy models` and `agy acp` commands.
 - `agy` does its own sign-in. The plugin never reads, copies or stores your login tokens, and never calls Google's servers itself.
 - `agy` keeps its own system prompt, its own tools and its own agent loop. OpenCode's system prompt is not sent. Extra tools, rules and the permission hook use `agy`'s documented MCP, rules and hooks features.
-- It identifies itself to `agy` as `opencode-agy-bridge`, with its version.
+- It identifies itself to `agy` as `opencode-antigravity-cli-acp`, with its version.
 - There is no account switching, pooling or quota workaround, and failed requests are not retried automatically.
 
 The terms allow wrapping unmodified Antigravity with a third-party interface over the Agent Client Protocol and adding MCP servers. They forbid using it as "a raw model proxy for an external agent loop". What remains uncertain:
@@ -68,7 +76,7 @@ Pick one method.
 ### Option A: Clone and reference by local path (recommended)
 
 ```bash
-git clone https://github.com/Myumiitsu/opencode-agy-bridge.git
+git clone https://github.com/Myumiitsu/opencode-antigravity-cli-acp.git
 ```
 
 Add the cloned directory to `~/.config/opencode/opencode.jsonc` (keep any entries already in `plugins`):
@@ -76,20 +84,20 @@ Add the cloned directory to `~/.config/opencode/opencode.jsonc` (keep any entrie
 ```jsonc
 {
   "plugins": [
-    "/path/to/opencode-agy-bridge"
+    "/path/to/opencode-antigravity-cli-acp"
   ]
 }
 ```
 
-A symlink or copy at `~/.config/opencode/plugins/opencode-agy-bridge` works too, with no config entry. Update with `git pull`.
+A symlink or copy at `~/.config/opencode/plugins/opencode-antigravity-cli-acp` works too, with no config entry. Update with `git pull`.
 
 ### Option B: Install from GitHub
 
 ```bash
-opencode plugin add github:Myumiitsu/opencode-agy-bridge
+opencode plugin add github:Myumiitsu/opencode-antigravity-cli-acp
 ```
 
-This adds the entry to your global configuration and downloads the plugin on first use, which can take some seconds before **AGY Bridge** appears. It needs OpenCode's background service (the default for Desktop and the TUI): one-shot `--standalone` commands exit before the plugin loads and report `Integration not found`. Use Option A for scripts and CI. Update with `opencode plugin update`; remove with `opencode plugin remove github:Myumiitsu/opencode-agy-bridge`, then `opencode service restart`.
+This adds the entry to your global configuration and downloads the plugin on first use, which can take some seconds before **AGY Bridge** appears. It needs OpenCode's background service (the default for Desktop and the TUI): one-shot `--standalone` commands exit before the plugin loads and report `Integration not found`. Use Option A for scripts and CI. Update with `opencode plugin update`; remove with `opencode plugin remove github:Myumiitsu/opencode-antigravity-cli-acp`, then `opencode service restart`.
 
 ## Use
 
@@ -110,7 +118,7 @@ To stop using it, remove the plugin entry and run `opencode service restart`, or
 {
   "plugins": [
     {
-      "package": "/path/to/opencode-agy-bridge",
+      "package": "/path/to/opencode-antigravity-cli-acp",
       "options": {
         "agyPath": "/path/to/agy"
       }
@@ -156,10 +164,10 @@ OPENCODE_AGY_TEST_RUNTIME="/path/to/opencode-cli" node --test test/tool-bridge.t
 
 ## Troubleshooting
 
-To see why the plugin has no models, run a command with a private server and logs. A signed-out or missing `agy` prints a `[opencode-agy-bridge]` line with the reason. This applies to a local install (Option A).
+To see why the plugin has no models, run a command with a private server and logs. A signed-out or missing `agy` prints a `[opencode-antigravity-cli-acp]` line with the reason. This applies to a local install (Option A).
 
 ```bash
-opencode run --standalone --print-logs -m agy-bridge/<model-id> "hi" 2>&1 | grep -F '[opencode-agy-bridge]'
+opencode run --standalone --print-logs -m agy-bridge/<model-id> "hi" 2>&1 | grep -F '[opencode-antigravity-cli-acp]'
 ```
 
 | Symptom | Cause and fix |
@@ -190,7 +198,7 @@ Errors are not retried automatically, so that a permission or quota error does n
 
 Created by **Myumiitsu** with AI-assisted development (Gemini 4 Neon via Antigravity / OpenCode; stock-runtime MCP bridge fix and context-growth fixes, session resuming, terms review and the switch to `agy`'s own tools by Claude Opus 5.6, Anthropic; typecheck fix by Claude Haiku 5.5, Anthropic; live verification, audio and tool-returned media support, orchestrator listing, CI, failure-path fixes and tests, and setup and troubleshooting docs, and the installer by Claude Sonnet 5.6, Anthropic; split into a generic ACP layer and an `agy` adapter by Claude Sonnet 5.6, Anthropic).
 
-The idea of saving `agy`'s conversation ID so a chat continues after a restart came from [raultov's `opencode-agy-bridge`](https://github.com/raultov/opencode-agy-bridge), a separate project with the same name. The implementation here is independent and shares no code with it.
+The idea of saving `agy`'s conversation ID so a chat continues after a restart came from [raultov's `opencode-agy-bridge`](https://github.com/raultov/opencode-agy-bridge), a separate project with a similar name. The implementation here is independent and shares no code with it.
 
 ## License
 

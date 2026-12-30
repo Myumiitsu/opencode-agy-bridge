@@ -172,7 +172,7 @@ test("agy is told who is calling, and gets instructions as rules instead of a sy
       agent: "explore",
     })
     const entries = log()
-    assert.equal(entries.find((entry) => entry.method === "initialize").clientInfo.name, "opencode-agy-bridge")
+    assert.equal(entries.find((entry) => entry.method === "initialize").clientInfo.name, "opencode-antigravity-cli-acp")
     const { args } = entries.find((entry) => entry.method === "session/new")
     assert.ok(!args.includes("--disable-telemetry") && !args.includes("--sandbox"))
     const { prompt, rules } = entries.at(-1)

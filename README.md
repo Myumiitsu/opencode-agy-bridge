@@ -50,7 +50,7 @@ What the plugin does to stay within them (terms as read on 2026-12-29):
 - It runs your own unmodified `agy`, only through the documented `agy models` and `agy acp` commands.
 - `agy` does its own sign-in. The plugin never reads, copies or stores your login tokens, and never calls Google's servers itself.
 - `agy` keeps its own system prompt, its own tools and its own agent loop. OpenCode's system prompt is not sent. Extra tools, rules and the permission hook use `agy`'s documented MCP, rules and hooks features.
-- It identifies itself to `agy` as `opencode-agy-bridge`, with its version.
+- It identifies itself to `agy` as `opencode-antigravity-cli-acp`, with its version.
 - There is no account switching, pooling or quota workaround, and failed requests are not retried automatically.
 
 The terms allow wrapping unmodified Antigravity with a third-party interface over the Agent Client Protocol and adding MCP servers. They forbid using it as "a raw model proxy for an external agent loop". What remains uncertain:
@@ -164,10 +164,10 @@ OPENCODE_AGY_TEST_RUNTIME="/path/to/opencode-cli" node --test test/tool-bridge.t
 
 ## Troubleshooting
 
-To see why the plugin has no models, run a command with a private server and logs. A signed-out or missing `agy` prints a `[opencode-agy-bridge]` line with the reason. This applies to a local install (Option A).
+To see why the plugin has no models, run a command with a private server and logs. A signed-out or missing `agy` prints a `[opencode-antigravity-cli-acp]` line with the reason. This applies to a local install (Option A).
 
 ```bash
-opencode run --standalone --print-logs -m agy-bridge/<model-id> "hi" 2>&1 | grep -F '[opencode-agy-bridge]'
+opencode run --standalone --print-logs -m agy-bridge/<model-id> "hi" 2>&1 | grep -F '[opencode-antigravity-cli-acp]'
 ```
 
 | Symptom | Cause and fix |

@@ -1,7 +1,7 @@
-export const PLUGIN_ID = "opencode-agy-bridge"
+export const PLUGIN_ID = "opencode-antigravity-cli-acp"
 export const PROVIDER_ID = "agy-bridge"
 export const PROVIDER_NAME = "AGY Bridge"
-export const PROVIDER_PACKAGE = "opencode-agy-bridge"
+export const PROVIDER_PACKAGE = "opencode-antigravity-cli-acp"
 export const METHOD_ID = "agy-login"
 export const CATALOG_KEY = "catalog"
 

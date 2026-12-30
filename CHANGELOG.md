@@ -3,7 +3,7 @@
 ## 0.2.0 (2026-12-30)
 
 ### Changed
-- Renamed from `opencode-agy-bridge` to `opencode-antigravity-cli-acp` and published to npm. The provider ID (`agy-bridge`) and plugin ID are unchanged.
+- Renamed from `opencode-agy-bridge` to `opencode-antigravity-cli-acp` and published to npm. The provider ID (`agy-bridge`) is unchanged. The plugin ID changed too, so chats from before the rename are replayed to `agy` instead of resumed.
 - Re-checked live on OpenCode 2.7.0 (files, shell, approvals, deny rules, plan agent, stop and continue, restart resume, subagents, skills, `execute`, image, `/goal`). Audio and PDF attachments were then confirmed working by hand on 2.7.0.
 - `agy` now uses its own file, command and web search tools instead of having them refused. OpenCode displays them and applies its permission rules to each call.
 - OpenCode's system prompt is no longer sent to `agy`. Personal instruction files and agent prompts are passed as `agy` rules.
